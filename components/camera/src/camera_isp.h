@@ -84,6 +84,7 @@ struct isp {
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
 	unsigned        asked_wait;     /* (12-03) frames since the last ask without it in them: after 15, AE goes on anyway */
+	unsigned        ae_frames;      /* frames since the sensor started: the first few are still settling */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };

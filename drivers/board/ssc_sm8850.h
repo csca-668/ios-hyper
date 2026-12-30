@@ -389,6 +389,17 @@ static volatile uint32_t ssc_lux_reads;         /* how often hw.sensors.lux was 
 extern uint32_t hakios_imu_sample_reads;        /* (imu.c) how often hw.sensors.sample was (hid_motion.h, hid_gyro.h) */
 static int64_t ssc_light[6];                    /* the light sensor's last sample, all of it */
 static unsigned ssc_light_count;
+/*
+ * (12-30) the rear camera's VL53L1 ToF: sns_std_sensor_event (1025) with sixteen floats, built by the
+ * driver's 0xb20893ec from its measurement structure.  [0] RangeMilliMeter, [1] RangeStatus,
+ * [2] RangeMinMilliMeter, [3] RangeMaxMilliMeter, [4] SignalRateRtnMegaCps, [5] SigmaMilliMeter,
+ * [6] AmbientRateRtnMegaCps, then driver state.  Everything is kept in thousandths (ssc_floats()'s
+ * units); the range status codes 0, 5 and 6 are the valid ones in ST's VL53L1 range-status table.
+ */
+static int64_t ssc_tof_raw[16];
+static unsigned ssc_tof_count;
+static uint32_t ssc_tof_event_status = 0xff, ssc_tof_range_status = 0xff, ssc_tof_events;
+static volatile int32_t ssc_tof_mm = -1;
 static uint32_t ssc_counts[8];                  /* samples of: accel gyro light prox mag pressure */
 static LCK_SPIN_DECLARE(ssc_shown_lock, &adsp_lock_group);
 
@@ -659,6 +670,60 @@ ssc_event(unsigned index, uint64_t low, uint64_t high, uint32_t msg_id, const ui
 		}
 		break;
 	case SSC_ROLE_DATA:
+		/*
+		 * (12-30) the rear camera's VL53L1 ToF.  The public sns_std_sensor_event carries sixteen floats
+		 * straight from the driver's RangeData: RangeMilliMeter, RangeStatus, RangeMin, RangeMax,
+		 * SignalRateRtnMegaCps, SigmaMilliMeter, AmbientRateRtnMegaCps, then the driver's own state.
+		 * This path keeps all sixteen readable through hw.sensors.tof; only a valid ST range status
+		 * (0, 5 or 6) produces ssc_tof_mm.  The uninitialised first frame has 8191 and status 255, and
+		 * comes through msg 1025 and sensor status 3 just like a real sample, so the range status is
+		 * what guards the distance.
+		 */
+		if (strcmp(st->type, "tof") == 0 && msg_id == SSC_MSG_SENSOR_EVENT) {
+			int64_t values[16];
+			unsigned count = 0;
+			uint32_t status = 0, range_status = 0xff;
+			int32_t mm = -1;
+
+			ssc_rd_init(&r, p, n);
+			while (ssc_next(&r, &f) == 1) {
+				if (f.num == 1) {
+					count = ssc_floats(&f, values, count, 16);
+				} else if (f.num == 2 && f.wt == SSC_PB_VARINT) {
+					status = (uint32_t)f.v;
+				}
+			}
+			if (count > 0) {
+				if (count > 1) {
+					range_status = (uint32_t)(values[1] / 1000);   /* ST code, not thousandths */
+				}
+				if (count >= 2 && (range_status == 0 || range_status == 5 || range_status == 6) &&
+				    values[0] > 0 && values[0] <= 5000 * 1000) {
+					mm = (int32_t)((values[0] + 500) / 1000);
+				}
+				st->samples++;
+				st->last_count = MIN(count, 6u);
+				st->last_status = status;
+				for (unsigned i = 0; i < MIN(count, 6u); i++) {
+					st->last[i] = values[i];
+				}
+				lck_spin_lock(&ssc_shown_lock);
+				for (unsigned i = 0; i < 16; i++) {
+					ssc_tof_raw[i] = i < count ? values[i] : 0;
+				}
+				ssc_tof_count = count;
+				ssc_tof_event_status = status;
+				ssc_tof_range_status = range_status;
+				ssc_tof_mm = mm;
+				ssc_tof_events++;
+				lck_spin_unlock(&ssc_shown_lock);
+				if (st->samples <= 3 || st->samples % 1000 == 0) {
+					ssc_say("ssc: tof #%u: %d mm (range status %u, sensor status %u, %u floats)\n",
+					    st->samples, mm, range_status, status, count);
+				}
+			}
+			break;
+		}
 		if (msg_id == SSC_MSG_SENSOR_EVENT || msg_id == SSC_MSG_PROXIMITY_EVENT) {
 			int64_t values[6];
 			unsigned count = 0;
@@ -852,6 +917,39 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, mag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LO
     "the magnetometer: x y z in thousandths of uT on Darwin's axes, its status (0 unreliable .. 3 high), then x y z raw (no hub bias)");
 SYSCTL_PROC(_hw_sensors, OID_AUTO, light, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, ssc_sysctl_light, "A",
     "the light sensor's last sample, all its numbers in thousandths (data[0] lux, data[1] raw ...)");
+
+static int
+ssc_sysctl_tof SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[384] = "";
+	int64_t v[16];
+	unsigned n;
+	uint32_t seq, event_status, range_status;
+	int32_t mm;
+
+	lck_spin_lock(&ssc_shown_lock);
+	memcpy(v, ssc_tof_raw, sizeof(v));
+	n = ssc_tof_count;
+	seq = ssc_tof_events;
+	event_status = ssc_tof_event_status;
+	range_status = ssc_tof_range_status;
+	mm = ssc_tof_mm;
+	lck_spin_unlock(&ssc_shown_lock);
+	snprintf(text, sizeof(text), "%d %u %u %u %u", mm, range_status, event_status, seq, n);
+	for (unsigned i = 0; i < n; i++) {
+		snprintf(text + strlen(text), sizeof(text) - strlen(text), " %lld", (long long)v[i]);
+	}
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+
+SYSCTL_INT(_hw_sensors, OID_AUTO, tof_mm, CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(int32_t *, &ssc_tof_mm), 0,
+    "the rear camera's VL53L1 ToF range in mm (-1: no valid range yet); the sensor hub (ssc=3)");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, tof, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    ssc_sysctl_tof, "A",
+    "the VL53L1 ToF: mm, range status, sensor status, sequence, float count, then all floats in thousandths: "
+    "RangeMilliMeter, RangeStatus, RangeMin, RangeMax, SignalRate, Sigma, AmbientRate, ...");
 
 static const char *const ssc_count_names[] = { "accel", "gyro", "light", "proximity", "mag", "pressure" };
 
@@ -1048,6 +1146,8 @@ static const char *const ssc_types[] = {
 	"hall", "sar", "device_orient", "gravity", "rotv", "game_rv", "geomag_rv", "sig_motion", "amd", "pedometer",
 	"tilt", "accel_cal", "gyro_cal", "mag_cal", "sensor_temperature", "registry", "resampler", "device_mode",
 	"hinge_angle", "color", "presence", "human_presence_detect", "ontable_detect", "tilt_to_wake",
+	/* (12-30) VL53L1 ToF: the sensor hub has it on the rear camera, under the "tof" data type. */
+	"tof",
 };
 
 static void
@@ -1157,10 +1257,15 @@ ssc_stream_test(void)
 	} wanted[] = {
 		{ "accel", 0x41200000u /* 10.0 */ }, { "gyro", 0x41200000u }, { "mag", 0x41200000u },
 		{ "pressure", 0x40a00000u /* 5.0 */ }, { "ambient_light", 0x40a00000u }, { "proximity", 0x40a00000u },
+		{ "tof", 0x41200000u /* 10.0 */ },
 		{ "tilt_to_wake", 0 }, { "tilt", 0 }, { "mag_cal", 0 },
 	}, service[] = {        /* ssc=3: what iOS is given -- motion at 50 a second, the compass at 25 */
 		{ "accel", 0x42480000u /* 50.0 */ }, { "gyro", 0x42480000u }, { "mag", 0x41c80000u /* 25.0 */ },
 		{ "pressure", 0x40a00000u }, { "ambient_light", 0x40a00000u }, { "proximity", 0x40a00000u },
+		/* (12-30) the rear camera's VL53L1 ToF at 10 Hz.  A 2 Hz stream was tried for a low-reflectance
+		 * 2.8 m door (the slower rate leaves room for a longer timing budget, if the driver scales it);
+		 * the door still had no return, so 10 Hz is kept for a fresh distance when a focus starts. */
+		{ "tof", 0x41200000u /* 10.0 */ },
 		/* raise to wake: the hub's own detector (sns_tilt_to_wake.json), else its plain tilt detector */
 		{ "tilt_to_wake", 0 }, { "tilt", 0 },
 		/* the compass's calibration (Xiaomi/AKM "Calibrated Mag"): what its events say is still being learnt (12-02) */

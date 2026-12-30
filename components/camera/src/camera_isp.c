@@ -20,6 +20,7 @@ _Static_assert(GISP_LSC_W == LSC_W && GISP_LSC_H == LSC_H, "the GPU's lens shadi
 
 #define WHITE          959             /* 1023 less the black level of 64 */
 #define LUT_WHITE       3836            /* WHITE in the gamma table's steps */
+#define AE_WARMUP       5               /* first frames after a sensor start can be black/transitional */
 
 void
 isp_init(struct isp *isp)
@@ -237,9 +238,69 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
 	double target = 0.11 * WHITE /* (popsicle: 0.15 looked "flooded with sunlight") */, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin, longest = isp->max_frame_lines ? isp->max_frame_lines : 2 * f->frame_lines_min;
+	uint32_t fast = f->frame_lines_min - f->margin;
+	/*
+	 * The sensor's own longest frame, not twice its shortest: the wide sensor's is fixed
+	 * (frame_lines_min == frame_lines_max, 40 ms at 25 fps).  Asking for more is clamped by the
+	 * kernel, so the frame never matches what AE asked for and every step waits 15 frames.
+	 */
+	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
+	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
 	double digital = 1;
+
+	/*
+	 * The sensor's first frames after it starts (or after a lens switch) are not the scene: on
+	 * the wide they read 2-4/1023 for four frames, then the real scene.  On the very first frame
+	 * take AE over with a command that keeps the current exposure but caps gain at 16x; the kernel
+	 * can start the wide at 62x and would otherwise drive it there while the warm-up frames arrive.
+	 * Only after those frames is the scene measured and exposed normally.
+	 */
+	if (isp->ae_frames < AE_WARMUP) {
+		if (isp->ae_frames == 0) {
+			uint32_t gain = f->gain;
+			uint32_t gain_16x = f->gain_unity <= UINT32_MAX / 16 ? f->gain_unity * 16 : UINT32_MAX;
+
+			/*
+			 * The kernel hands over with its own start value, which can sit at the wide's 62x
+			 * maximum (33.2 ms, 60.9x, mean 4 on the first frame here, then a badly overexposed
+			 * scene for the next frames).  Start at the 16x analog ceiling this AE already uses
+			 * for normal operation instead; warm-up then measures the settled scene and can
+			 * raise to the sensor's true maximum if it is dark.
+			 */
+			if (gain > gain_16x) {
+				gain = gain_16x;
+			}
+			if (gain < f->gain_unity) {
+				gain = f->gain_unity;
+			}
+			isp->ae_frames = 1;
+			isp->digital = 1;
+			isp->asked_lines = f->exposure_lines;
+			isp->asked_gain = gain;
+			isp->asked_frame_lines = f->frame_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			memset(c, 0, sizeof(*c));
+			c->command = HAKIOS_CAMERA_EXPOSURE;
+			c->a = f->exposure_lines;
+			c->b = gain;
+			c->c = f->frame_lines;
+			return true;
+		}
+		isp->ae_frames++;
+		return false;
+	}
+	if (isp->ae_frames == AE_WARMUP) {
+		/*
+		 * The hold command only stopped the kernel's own AE.  Its values may already be stale
+		 * by the time the sensor has settled, so treat the first settled frame as a fresh
+		 * measurement rather than waiting for that hold value to come back for 15 frames.
+		 */
+		isp->ae_frames++;
+		isp->asked = false;
+		isp->asked_wait = 0;
+	}
 
 	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
 		return false;                   /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
@@ -252,6 +313,28 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	}
 	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
 	if (ratio > 0.94 && ratio < 1.06) {
+		/*
+		 * Holding is a decision too.  If no exposure command has gone out yet (for example a
+		 * frame on which AE wants to hold before the warm-up path has claimed the sensor), send
+		 * the held exposure now: the kernel keeps its own AE until userland's first exposure
+		 * command.  Marking the measured exposure as accepted also lets the guard ignore later
+		 * mismatched frames instead of driving AE to maximum gain.
+		 */
+		bool claim = !isp->asked;
+
+		isp->asked_lines = f->exposure_lines;
+		isp->asked_gain = f->gain;
+		isp->asked_frame_lines = f->frame_lines;
+		isp->asked = true;
+		isp->asked_wait = 0;
+		if (claim) {
+			memset(c, 0, sizeof(*c));
+			c->command = HAKIOS_CAMERA_EXPOSURE;
+			c->a = f->exposure_lines;
+			c->b = f->gain;
+			c->c = f->frame_lines;
+			return true;
+		}
 		return false;
 	}
 	want = now * pow(ratio, 0.7);
@@ -411,22 +494,34 @@ isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_s
 		const struct isp_tuning *t = isp->tuning;
 		uint32_t i;
 		float u;
+		float grey_r = r, grey_b = b, line_r, line_b;
 
 		on_reference_line(t, 1 / r, 1 / b, &i, &u);
-		r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
-		b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		line_r = 1 / expf(logf(t->ref[i][0]) + u * (logf(t->ref[i + 1][0]) - logf(t->ref[i][0])));
+		line_b = 1 / expf(logf(t->ref[i][1]) + u * (logf(t->ref[i + 1][1]) - logf(t->ref[i][1])));
+		/*
+		 * The reference line is a prior, not a measurement.  A white/grey screen or sheet can
+		 * have a green-heavy spectrum that sits off the Planckian/locus line; snapping to the
+		 * line then leaves a cyan/green cast even though most cells are clearly neutral.  Here
+		 * the nearly-grey evidence is strong (weight 1): use the measured grey-world gains.
+		 * With little neutral evidence (weight 0) keep the line's tint protection; in between
+		 * fade between the two.  This is what makes a full grey screen agree with the
+		 * untuned grey-world path while still rejecting strongly coloured scenes.
+		 */
+		r = line_r + (grey_r - line_r) * w;
+		b = line_b + (grey_b - line_b) * w;
 	} else {
 		keep_tint(f, &r, &b, false);
 	}
 	r = r < 0.5f ? 0.5f : r > 4 ? 4 : r;
 	b = b < 0.5f ? 0.5f : b > 4 ? 4 : b;
 	/*
-	 * A tenth of the way for each frame of the *sensor's* (30 at the most), not for each that got here: the 3.5 a second of a
+	 * A fifth of the way for each frame of the *sensor's* (30 at the most), not for each that got here: the 3.5 a second of a
 	 * hot phone took eight seconds and more. The first picture with enough light in it, all of the way: the gains of 1 it
 	 * starts from are no light's, they are the sensor's own green.
 	 */
 	uint64_t frames = isp->wb_sequence != 0 && f->sequence > isp->wb_sequence ? f->sequence - isp->wb_sequence : 1;
-	float k = isp->wb_started || !many ? 1 - powf(0.9f, frames > 30 ? 30.0f : (float)frames) : 1;
+	float k = isp->wb_started || !many ? 1 - powf(0.8f, frames > 30 ? 30.0f : (float)frames) : 1;
 
 	isp->wb_started = isp->wb_started || many;
 	isp->wb_sequence = f->sequence;
