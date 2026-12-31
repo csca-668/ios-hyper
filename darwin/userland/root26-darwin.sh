@@ -324,12 +324,6 @@ CONF
 PLAIN=()
 if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 	cp -r "$IOS_REPO/firmware/$BOARD/fw" "$T/fw"
-	# (12-30) the cameras' colour tuning (RWCISP02: CCM, lens shading and AWB reference lights).
-	# camera_device.c reads /private/var/hakios_sapd first (a hot-deployed override) and then
-	# /hakios/fw; putting the files here makes the tuning survive a reboot without a copy step.
-	for f in "$IOS_REPO"/components/camera/fw/*.isp; do
-		[ -f "$f" ] && cp "$f" "$T/fw/"
-	done
 	# the network the radio is to join (its name, then its passphrase) is a secret, as userland/userland/build.sh
 	# treats it: left out with SHARE=1, and otherwise readable by its owner alone
 	rm -f "$T/fw/network"

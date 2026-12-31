@@ -2513,9 +2513,10 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 
 /*
  * The sensor's colour tuning, when the image has one: camera-<name>.isp, made by components/camera/tools/
- * camtuning.py (V3) or camtuning_v6.py (this phone's Parameter Parser V6.0.7 files). The two OV50M sensors have
- * the same chip name, so front and ultra are told apart by the kernel's sensor number. The persistent
- * directory is read first: the tuning files are a few hundred KB and do not belong in the boot image.
+ * camtuning.py (V3) or camtuning_v6.py (this phone's Parameter Parser V6.0.7 files), from the HyperOS tuned
+ * blobs the build pulls off the phone. The two OV50M sensors have the same chip name, so front and ultra are
+ * told apart by the kernel's sensor number. A tuning file hot-deployed in the persistent directory is read
+ * first; the build's generated copy is the /hakios/fw fallback.
  */
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
