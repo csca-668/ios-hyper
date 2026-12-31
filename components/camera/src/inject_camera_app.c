@@ -519,6 +519,8 @@ static bool label_fix = true, fixing;
  * from the full ultra wide to the full wide.  The front camera is a plain digital zoom, 1x..2x.
  */
 #define BACK_ULTRA_ZOOM  (2.0 / 1.292)
+/* The button/dial label; the optical factor stays BACK_ULTRA_ZOOM. */
+#define BACK_ULTRA_LABEL 0.7
 #define FRONT_MAX_ZOOM   2.0
 
 /*
@@ -556,7 +558,7 @@ triple_lists(id factors, id labels, id *outFactors, id *outLabels)
 {
 	long n = array_count(factors);
 	double first = n > 0 ? array_double(factors, 0) : 0, most = n > 0 ? array_double(factors, n - 1) : 0;
-	double tf[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { 0.5, 1, 5, most / 2 };
+	double tf[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 	bool f_ok, l_ok;
 
 	if (!label_fix || !back_open() || n < 2 || n > 4 || fabs(first - 1) > 1e-6 || most <= 10) {
@@ -635,7 +637,7 @@ zoom_points_fix(id self)
 	bool dual = n == 3 && fabs(first - 1) < 1e-6 && fabs(array_double(zooms, 1) - 2) < 1e-6 && most > 10;
 
 	if (plain || dual) {
-		double tz[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { 0.5, 1, 5, most / 2 };
+		double tz[4] = { BACK_ULTRA_ZOOM, 2, 10, most }, tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 
 		if (array_is(zooms, tz, 4) && array_is(labels, tl, 4)) {
 			return;
@@ -644,7 +646,7 @@ zoom_points_fix(id self)
 		original_set_zoom_factors(self, sel_registerName("_setZoomFactors:"), number_array(tz, 4));
 		original_set_display_factors(self, sel_registerName("_setDisplayZoomFactors:"), number_array(tl, 4));
 		fixing = false;
-		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the triple camera's [%g 2 10 %g] / [0.5 1 5 %g]\n", z, d,
+		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the triple camera's [%g 2 10 %g] / [0.7 1 5 %g]\n", z, d,
 		    BACK_ULTRA_ZOOM, most,
 		    most / 2);
 	} else if (!back_open() && n >= 1 && n <= 4 && fabs(first - 1) < 1e-6 &&
@@ -661,12 +663,12 @@ zoom_points_fix(id self)
 		say("hakios: Camera: zoom points: factors [%s] labels [%s] -> the front camera's [1 2] / [1 2]\n", z, d);
 	} else if (n == 4 && fabs(array_double(zooms, 2) - 10) < 1e-6 && array_count(labels) != 4) {
 		/* (ours, its labels set again by the app alone) */
-		double tl[4] = { 0.5, 1, 5, most / 2 };
+		double tl[4] = { BACK_ULTRA_LABEL, 1, 5, most / 2 };
 
 		fixing = true;
 		original_set_display_factors(self, sel_registerName("_setDisplayZoomFactors:"), number_array(tl, 4));
 		fixing = false;
-		say("hakios: Camera: zoom points: labels [%s] for [%s] -> [0.5 1 5 %g]\n", d, z, most / 2);
+		say("hakios: Camera: zoom points: labels [%s] for [%s] -> [0.7 1 5 %g]\n", d, z, most / 2);
 	} else {
 		say("hakios: Camera: zoom points: factors [%s] labels [%s] (left)\n", z, d);
 	}
@@ -952,7 +954,8 @@ button_zoom(id self, SEL sel, double label, long device)
 	bool back = back_device(device), front = front_device(device);
 
 	if (label_fix && back) {
-		out = fabs(label - 0.5) < 1e-3 ? BACK_ULTRA_ZOOM : label * 2;
+		out = (fabs(label - BACK_ULTRA_LABEL) < 1e-3 || fabs(label - 0.5) < 1e-3) ?
+		    BACK_ULTRA_ZOOM : label * 2;
 	} else if (label_fix && front) {
 		out = label < 1 ? 1 : label > FRONT_MAX_ZOOM ? FRONT_MAX_ZOOM : label;
 	}
@@ -1122,7 +1125,7 @@ hook_multiplier(void)
 	original_fig_ramp_zoom = (void (*)(id, SEL, double, float))hook_in("AVCaptureFigVideoDevice", "rampToVideoZoomFactor:withRate:",
 	    (IMP)fig_ramp_zoom);
 	say("hakios: Camera: triple zoom buttons: the 5x point is in the back camera's zoomPoints\n");
-	say("hakios: Camera: zoom labels: the back camera's halved (\"1x\" = the wide at 2.0, \"0.5x\" = the ultra wide at 1.0)\n");
+	say("hakios: Camera: zoom labels: the back camera's halved (\"1x\" = the wide at 2.0, \"0.7x\" = the ultra wide at 1.548)\n");
 	return true;
 }
 

@@ -2662,24 +2662,26 @@ cam_dev_make(void)
 #define TELE_LENS_POS_FAR       768u            /* (camera_device.c AF_FAR) */
 #define TELE_LENS_ADDR          0x3c
 /*
- * (2026-12-30) The front and ultra-wide OV50M VCMs: a PD9302AB on each sensor's
- * own I2C bus, at 0x18 (front) and 0x3e (ultra-wide).  The kernel device tree's
- * qcom,actuator nodes say 0x09, but a live bus scan finds nothing there and ACKs
- * these two addresses; the PD9302AB register sequence below wakes both and moves
- * their lenses.  HyperOS's cam_i2c_write trace shows 8-bit register addresses and
- * 16-bit data (high byte first), with the position at 0x03.  MI_AFCali's two focus
- * ends for each module (ObjDistance cm -> DAC) are the mapping below:
- *   front: 15 cm -> 527, 37 cm -> 436
- *   ultra:  5 cm -> 653, 2000 cm -> 505
- * Userland's position 0 (far) .. 768 (near) maps onto each DAC range.
+ * (2026-12-31) The front and ultra-wide OV50M VCMs: a PD9302AB on each sensor's
+ * own bus, both at 7-bit address 0x0c.  HyperOS's i2c_write trace confirms the
+ * front on i2c-9 and the ultra-wide on i2c-8, both with slave address 0x0c.
+ * The earlier 0x18/0x3e values were not the actuator addresses (the front
+ * sequence reached an ACKing device, but the ultra-wide one never moved).
+ * The i2c trace also shows the register widths: 0x02, 0x06, 0x07 and 0x0A take
+ * one data byte; only position 0x03 takes two bytes, high byte first.  The
+ * stock init tables are front 0x06=0x80/0x07=0x5A/0x0A=0x00 and ultra-wide
+ * 0x06=0xC0/0x07=0x58/0x0A=0x01.  The front mapping below is the one that the
+ * front AF has used successfully; the ultra-wide endpoints are the range the
+ * stock camera actually commanded in its trace (467 far .. 537 near), not the
+ * previous 505..653 mapping.
  */
-#define PD9302AB_FRONT_ADDR     0x18
-#define PD9302AB_ULTRA_ADDR     0x3e
+#define PD9302AB_FRONT_ADDR     0x0c
+#define PD9302AB_ULTRA_ADDR     0x0c
 #define PD9302AB_POS_FAR        768u
 #define PD9302AB_FRONT_FAR_DAC  436u
 #define PD9302AB_FRONT_NEAR_DAC 527u
-#define PD9302AB_ULTRA_FAR_DAC  505u
-#define PD9302AB_ULTRA_NEAR_DAC 653u
+#define PD9302AB_ULTRA_FAR_DAC  467u
+#define PD9302AB_ULTRA_NEAR_DAC 537u
 /* (12-30) hw.sensors.tele_cal: the two GN8 factory focus points for the ToF pre-position. */
 SYSCTL_DECL(_hw_sensors);
 
@@ -2691,9 +2693,9 @@ static int pd9302ab_front_addr = PD9302AB_FRONT_ADDR;
 static int pd9302ab_ultra_addr = PD9302AB_ULTRA_ADDR;
 
 SYSCTL_INT(_hw_sensors, OID_AUTO, pd9302_front_addr, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    &pd9302ab_front_addr, 0, "diagnostic: front PD9302AB 7-bit I2C address (default 0x18)");
+    &pd9302ab_front_addr, 0, "diagnostic: front PD9302AB 7-bit I2C address (default 0x0c)");
 SYSCTL_INT(_hw_sensors, OID_AUTO, pd9302_ultra_addr, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    &pd9302ab_ultra_addr, 0, "diagnostic: ultra-wide PD9302AB 7-bit I2C address (default 0x3e)");
+    &pd9302ab_ultra_addr, 0, "diagnostic: ultra-wide PD9302AB 7-bit I2C address (default 0x0c)");
 
 static struct {
 	bool            ok;
@@ -3433,17 +3435,44 @@ pd9302ab_dac(uint32_t pos)
 	return far + ((near - far) * pos + PD9302AB_POS_FAR / 2) / PD9302AB_POS_FAR;
 }
 
+/*
+ * HyperOS's i2c_write trace gives the PD9302AB protocol.  The configuration
+ * registers 0x02, 0x06, 0x07 and 0x0A take one data byte; only the 16-bit
+ * position at 0x03 takes two bytes, high byte first.  The stock front and
+ * ultra-wide traces differ in their power-on tables and how often they send
+ * them:
+ *   front: 0x06=0x0080, 0x07=0x005A, 0x0A=0x0000, table twice, position
+ *          after the second table;
+ *   ultra: 0x06=0x00C0, 0x07=0x0058, 0x0A=0x0001, table once, position about
+ *          2.4 ms later.
+ * Both use the 0x02=1, 0, 2 prefix.  Every following focus move writes only
+ * the position at 0x03.  The previous code wrote the configuration values as
+ * 16-bit data (two bytes into one-byte registers) and repeated the whole table
+ * on every move; that is what kept the ultra-wide lens still.
+ */
 static bool
-pd9302ab_reg(uint8_t reg, uint16_t value)
+pd9302ab_reg8(uint8_t reg, uint8_t value)
+{
+	bool a0, a1, a2;
+
+	i2c_start();
+	a0 = i2c_write((uint8_t)(lens_address() << 1));
+	a1 = a0 && i2c_write(reg);
+	a2 = a1 && i2c_write(value);
+	i2c_stop();
+	if (!(a0 && a1 && a2)) {
+		say("lens: PD9302AB %s: write 0x%02x = 0x%02x: ack addr=%d reg=%d data=%d\n",
+		    cur->name, reg, value, a0, a1, a2);
+		return false;
+	}
+	return true;
+}
+
+static bool
+pd9302ab_reg16(uint8_t reg, uint16_t value)
 {
 	bool a0, a1, a2, a3;
 
-	/*
-	 * One PD9302AB write: 8-bit register address, then a 16-bit value, high
-	 * byte first.  The move table also writes position 0x03 as 16 bits, and
-	 * the stock trace's 0x0001/0x0080/0x00c0 values are 16-bit data too.
-	 * Check each byte separately so the first test names what was not ACKed.
-	 */
 	i2c_start();
 	a0 = i2c_write((uint8_t)(lens_address() << 1));
 	a1 = a0 && i2c_write(reg);
@@ -3458,67 +3487,64 @@ pd9302ab_reg(uint8_t reg, uint16_t value)
 	return true;
 }
 
-/*
- * The move settings: the stock trace shows these writes five seconds after
- * power-up (a focus move; there is no camera release or park log at that time),
- * followed by the 16-bit position and the 0x02=1 pulse 10 ms later.  The same
- * table is sent for every move.  The PD9302AB actuator library only provides
- * GetSyncParkLens (it sets the park position to 0x200 and a 10 ms delay), not
- * the write sequence itself.
- */
 static bool
-pd9302ab_move_settings(uint32_t dac)
+pd9302ab_config(void)
 {
+	uint8_t current, p7, p10;
 	bool ok = true;
 
-	ok = ok && pd9302ab_reg(0x02, 0x0001);
-	ok = ok && pd9302ab_reg(0x02, 0x0000);
-	ok = ok && pd9302ab_reg(0x02, 0x0002);
-	ok = ok && pd9302ab_reg(0x06, 0x00c0);
-	ok = ok && pd9302ab_reg(0x07, 0x0058);
-	ok = ok && pd9302ab_reg(0x0a, 0x0001);
-	ok = ok && pd9302ab_reg(0x03, (uint16_t)dac);
-	if (ok) {
-		ms(10);
-		ok = pd9302ab_reg(0x02, 0x0001);
+	if (cur == &links[0]) {
+		current = 0x80;
+		p7 = 0x5a;
+		p10 = 0x00;
+	} else {
+		current = 0xc0;
+		p7 = 0x58;
+		p10 = 0x01;
 	}
-	return ok;
-}
-
-/*
- * The first move: the stock trace's power-on settings (0x0080 current), then its
- * move settings (0x00c0) at the requested position.  Do not scan the whole bus
- * here: a scan takes too long inside the stream's start (the wide camera's note
- * below says iOS dropped that stream after one).  The addresses above are known.
- */
-static bool
-pd9302ab_start(uint32_t pos)
-{
-	uint32_t dac = pd9302ab_dac(pos);
-	bool ok = true;
-
-	ms(20);
-	say("lens: PD9302AB %s: init at %u kHz, addr 0x%02x\n", cur->name,
-	    500u / i2c_half_us, lens_address());
-
-	ok = ok && pd9302ab_reg(0x02, 0x0001);
-	ok = ok && pd9302ab_reg(0x02, 0x0000);
-	ok = ok && pd9302ab_reg(0x02, 0x0002);
-	ok = ok && pd9302ab_reg(0x06, 0x0080);
-	ok = ok && pd9302ab_reg(0x07, 0x0058);
-	ok = ok && pd9302ab_reg(0x0a, 0x0001);
-	ms(10);
-	ok = ok && pd9302ab_move_settings(dac);
-	if (ok) {
-		say("lens: PD9302AB %s awake, at %u (DAC %u)\n", cur->name, pos, dac);
-	}
+	ok = ok && pd9302ab_reg8(0x02, 0x01);
+	ok = ok && pd9302ab_reg8(0x02, 0x00);
+	ok = ok && pd9302ab_reg8(0x02, 0x02);
+	ok = ok && pd9302ab_reg8(0x06, current);
+	ok = ok && pd9302ab_reg8(0x07, p7);
+	ok = ok && pd9302ab_reg8(0x0a, p10);
 	return ok;
 }
 
 static bool
 pd9302ab_move(uint32_t pos)
 {
-	return pd9302ab_move_settings(pd9302ab_dac(pos));
+	return pd9302ab_reg16(0x03, (uint16_t)pd9302ab_dac(pos));
+}
+
+static bool
+pd9302ab_start(uint32_t pos)
+{
+	uint32_t dac = pd9302ab_dac(pos);
+	bool ok;
+
+	ms(20);
+	say("lens: PD9302AB %s: init at %u kHz, addr 0x%02x\n", cur->name,
+	    500u / i2c_half_us, lens_address());
+	if (cur == &links[0]) {
+		ok = pd9302ab_config();
+		if (ok) {
+			ms(10);
+			ok = pd9302ab_config();
+		}
+	} else {
+		ok = pd9302ab_config();
+		if (ok) {
+			ms(3);
+		}
+	}
+	if (ok) {
+		ok = pd9302ab_move(pos);
+	}
+	if (ok) {
+		say("lens: PD9302AB %s awake, at %u (DAC %u)\n", cur->name, pos, dac);
+	}
+	return ok;
 }
 
 /* the lens woken and walked (steps of 100 codes, 2 ms apart: no knock) from its rest to `pos' */
