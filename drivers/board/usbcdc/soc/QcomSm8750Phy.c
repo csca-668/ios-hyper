@@ -751,6 +751,10 @@ QcomSm8850UsbSsPhyInit(const QCOM_SM8750_PHY_PLATFORM *platform, QCOM_SM8750_PHY
     (void)rd32(&ctx, QUD_SM8750_GCC_BASE + 0x39070u, &ctx.diag->init_pipe_cbcr);
     (void)rd32(&ctx, QUD_SM8850_TLMM_GPIO60_BASE, &ctx.diag->gpio60_cfg);
     (void)rd32(&ctx, QUD_SM8850_TLMM_GPIO60_BASE + 4u, &ctx.diag->gpio60_io);
+    /* Record the lane direction actually programmed into TYPEC_CTRL below.
+     * The orientation watchdog compares this with the live GPIO60 value; a
+     * stale zero here makes it retry a correct USB2-only connection forever. */
+    ctx.diag->lane_reverse = ctx.diag->gpio60_io & 1u;
 
     /* 1. QMP supplies (vdda-phy 1.2 V, vdda-pll 0.88 V). */
     if (!sm8850_enable_rails(&ctx)) {
