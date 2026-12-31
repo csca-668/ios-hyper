@@ -245,6 +245,34 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTL
     NULL, 0, sysctl_usb_stats, "A", "SM8850 DWC3 Apple USBMux status and counters");
 
 static int
+sysctl_usb_link(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	qcom_usb_link_diag ld;
+	char buf[640];
+
+	qcom_usb_link_get_diag(&ld);
+	snprintf(buf, sizeof(buf),
+	    "ss_capable=%u super_speed=%u speed_mbps=%u dcfg=0x%x dsts=0x%x pipe=0x%x gctl=0x%x "
+	    "ncm=%u/%u mtp=%u/%u ram=%u md=%u txf7=0x%x->0x%x txf8=0x%x->0x%x "
+	    "ssphy=%d/%u/%d pcs=0x%x->0x%x pipeclk=0x%x->0x%x/%x aux=0x%x/0x%x typec=0x%x mode=0x%x vdda=0x%x/0x%x rsc=0x%x gpio=0x%x/0x%x q=0x%x/0x%x/0x%x pll=0x%x/0x%x mux=0x%x",
+	    ld.ss_capable, ld.super_speed, ld.link_speed_mbps, ld.dcfg, ld.dsts,
+	    ld.gusb3pipectl, ld.gctl, ld.ncm_enabled, ld.ncm_disable_reason,
+	    ld.mtp_enabled, ld.mtp_disable_reason, ld.ram_depth, ld.mdbytes,
+	    ld.txf7_before, ld.txf7_after, ld.txf8_before, ld.txf8_after,
+	    (int)ld.ss_phy_result, ld.ss_phy_stage, (int)ld.ss_phy_sub,
+	    ld.ss_phy_init_pcs, ld.ss_phy_pcs, ld.ss_phy_init_pipe, ld.ss_phy_pipe, ld.ss_phy_pipe_en,
+	    ld.ss_phy_aux, ld.ss_phy_com_aux, ld.ss_phy_typec, ld.ss_phy_mode,
+	    ld.ss_phy_vdda_phy, ld.ss_phy_vdda_pll, ld.ss_phy_rsc,
+	    ld.ss_phy_gpio60_cfg, ld.ss_phy_gpio60_io,
+	    ld.qscratch_gen, ld.qscratch_hs, ld.qscratch_ss,
+	    ld.ss_phy_pll_c_ready, ld.ss_phy_pll_cmn, ld.ss_phy_pipe_mux);
+	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, usb_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_usb_link, "A", "SM8850 DWC3 link speed and SuperSpeed/FIFO diagnostics");
+
+static int
 sysctl_usb_mode(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	int val = (int)qcom_usb_get_mode();
