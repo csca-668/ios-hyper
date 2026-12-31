@@ -3247,6 +3247,45 @@ int qcom_usb_host_attached(void)
 {
     return native.core_initialized && native.core && dwc3_host_attached(native.core);
 }
+
+/*
+ * True when the host is attached at USB2 speed but the QMP PHY's latched
+ * SuperSpeed lane orientation no longer matches the live Type-C GPIO60.
+ *
+ * The PHY is initialized before the charger firmware has necessarily settled
+ * GPIO60, and connector changes after boot do not reinitialize it.  Reading
+ * the live pin here lets the USB worker reinitialize the PHY with the correct
+ * lane before asking the host to enumerate again.  A USB2-only port or cable
+ * still settles at HS, but with the direction now matching, so this does not
+ * loop.
+ */
+int
+qcom_usb_ss_orientation_mismatch(int *live_reverse, int *used_reverse)
+{
+#if QUD_SM8850_PHY_WAKE
+    volatile uint32_t *gpio;
+    int live, used;
+
+    if (live_reverse) *live_reverse = -1;
+    if (used_reverse) *used_reverse = -1;
+    if (!native.core_initialized || !native.core) return 0;
+    if (qcom_usb_get_mode() != QCOM_USB_MODE_APPLE) return 0;
+    if (!dwc3_host_attached(native.core) || dwc3_superspeed_active(native.core)) return 0;
+    gpio = sm8750_phy_mmio(QUD_SM8850_TLMM_GPIO60_BASE + 4u);
+    if (!gpio) return 0;
+    barrier(0);
+    live = (int)(*gpio & 1u);
+    barrier(0);
+    used = (int)sm8850_ss_phy_last_diag.lane_reverse;
+    if (live_reverse) *live_reverse = live;
+    if (used_reverse) *used_reverse = used;
+    return live != used;
+#else
+    (void)live_reverse;
+    (void)used_reverse;
+    return 0;
+#endif
+}
 uint32_t qcom_usb_mux_max_packet(void) { return __atomic_load_n(&usb_mux_mps_cached, __ATOMIC_ACQUIRE); }
 uint32_t qcom_usb_mux_generation(void) { return __atomic_load_n(&usb_mux_gen_cached, __ATOMIC_ACQUIRE); }
 

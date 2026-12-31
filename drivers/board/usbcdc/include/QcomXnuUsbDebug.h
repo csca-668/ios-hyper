@@ -310,6 +310,7 @@ int qcom_usb_mux_tx_idle(void);
 int qcom_usb_mux_enabled(void);
 int qcom_usb_mux_active(void);
 int qcom_usb_host_attached(void);
+int qcom_usb_ss_orientation_mismatch(int *live_reverse, int *used_reverse);
 uint32_t qcom_usb_mux_max_packet(void);
 uint32_t qcom_usb_mux_generation(void);
 void qcom_usb_mux_flush(void);

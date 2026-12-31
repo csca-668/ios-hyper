@@ -61,13 +61,34 @@ static void
 usbmux_worker_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	int last_active = -1;
+	uint64_t last_orient_switch_ns = 0;
 
 	for (;;) {
 		int active = qcom_usb_mux_active();
 		int busy = active || qcom_usb_mux_rx_pending() > 0 || qcom_usb_mux_tx_pending() > 0 ||
 		    qcom_usb_debug_poll_active();
+		int live_reverse = -1, used_reverse = -1;
 
 		qcom_usb_debug_poll();
+		if (qcom_usb_ss_orientation_mismatch(&live_reverse, &used_reverse)) {
+			uint64_t now, now_ns;
+
+			clock_get_uptime(&now);
+			absolutetime_to_nanoseconds(now, &now_ns);
+			if (now_ns - last_orient_switch_ns >= NSEC_PER_SEC &&
+			    qcom_usb_mode_switch_begin() == 1) {
+				last_orient_switch_ns = now_ns;
+				printf("usb: SuperSpeed lane orientation stale (PHY %d, GPIO60 %d); reinitializing\n",
+				    used_reverse, live_reverse);
+				/* Leave the device stopped long enough for the host to
+				 * observe a real disconnect before reconnecting. */
+				delay_for_interval(100, NSEC_PER_MSEC);
+				if (qcom_usb_mode_switch_finish(QCOM_USB_MODE_APPLE) != 1) {
+					printf("usb: SuperSpeed lane orientation refresh failed\n");
+				}
+				continue;
+			}
+		}
 		active = qcom_usb_mux_active();
 		if (active != last_active) {
 			last_active = active;

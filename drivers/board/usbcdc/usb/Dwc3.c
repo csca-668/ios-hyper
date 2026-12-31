@@ -2094,7 +2094,7 @@ int dwc3_init_flags(void *context, size_t context_bytes,
         trace(d, DWC3_TRACE_ID, DWC3_GHWPARAMS1, params);
         return -2;
     }
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | DWC3_DCTL_KEEP_CONNECT));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     wr(d, DWC3_GUSB2PHYCFG(0),
        rd(d, DWC3_GUSB2PHYCFG(0)) & ~(DWC3_GUSB2PHYCFG_SUSPHY | (1u << 8)));
@@ -2412,7 +2412,15 @@ void dwc3_get_init_diag(const struct dwc3 *d, struct dwc3_init_diag *out)
 int dwc3_start(struct dwc3 *d)
 {
     if (!d || !d->initialized || d->failed) return -1;
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);
+    {
+        uint32_t dctl = rd(d, DWC3_DCTL);
+
+        /* A fresh run must not keep a firmware/bootloader soft-connect alive:
+         * clearing KEEP_CONNECT (as Linux does before RUN_STOP) lets a later
+         * RUN_STOP=0 actually disconnect the host for re-enumeration. */
+        dctl &= ~DWC3_DCTL_KEEP_CONNECT;
+        wr(d, DWC3_DCTL, dctl | DWC3_DCTL_RUN_STOP);
+    }
     d->running = 1; return 0;
 }
 int dwc3_poll(struct dwc3 *d, unsigned budget)
@@ -2910,7 +2918,7 @@ int dwc3_stop(struct dwc3 *d)
     wr(d, DWC3_GUSB3PIPECTL(0),
        rd(d, DWC3_GUSB3PIPECTL(0)) & ~DWC3_GUSB3PIPECTL_SUSPHY);
     wr(d, DWC3_DEVTEN, 0); wr(d, DWC3_DALEPENA, 0);
-    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) & ~(DWC3_DCTL_RUN_STOP | DWC3_DCTL_KEEP_CONNECT));
     if (wait_mask(d, DWC3_DSTS, DWC3_DSTS_DEVCTRLHLT, DWC3_DSTS_DEVCTRLHLT)) return -3;
     d->super_speed = 0u;
     d->host_attached = 0u;
