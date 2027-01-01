@@ -52,6 +52,7 @@
 #include <sys/errno.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/kauth.h>
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
 #include <vm/vm_kern.h>
@@ -3306,9 +3307,10 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, lsc_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     0, lsc_cal_sysctl, "A", "the streaming lens's EEPROM lens-shading block: sensor number and 1772 bytes as hex");
 
 /*
- * (2027-01-01) hw.sensors.eeprom_diag: a diagnostic reader for the EEPROM calibration work (AWB/LSC/PDAF
- * blocks, module data).  The camera buses are bit-banged without a lock and the streaming thread is the
- * one that uses them, so a sysctl WRITE only queues a request, "<address> <offset> <length>" (hex,
+ * (2027-01-01) hw.sensors.eeprom_diag: a root-only diagnostic reader for the EEPROM calibration work
+ * (AWB/LSC/PDAF blocks, module data).  It queues accesses to the camera buses, which the streaming
+ * thread bit-bangs without a lock, so it has no CTLFLAG_ANYBODY: only root may read or write it.
+ * A sysctl WRITE only queues a request, "<address> <offset> <length>" (hex,
  * length up to 1024 bytes), which the streaming thread carries out in 64-byte pieces between frames.
  * A READ returns "none", "busy", or "ok <address> <offset> <length> <hex bytes>" / "err ..." with the
  * request's three numbers.  The address is the EEPROM's 7-bit I2C address; the request runs on the lens
@@ -3372,6 +3374,13 @@ eeprom_diag_sysctl SYSCTL_HANDLER_ARGS
 	char cmd[64];
 	int error;
 
+	/*
+	 * Root only for reading as well as writing: the sysctl core's CTLFLAG_ANYBODY check
+	 * only covers writes, and a read can carry the EEPROM's calibration bytes.
+	 */
+	if (req->p != NULL && kauth_cred_getuid(kauth_cred_get()) != 0) {
+		return EPERM;
+	}
 	if (req->newptr != USER_ADDR_NULL) {
 		uint32_t addr, off, len;
 		const char *p;
@@ -3436,8 +3445,8 @@ eeprom_diag_sysctl SYSCTL_HANDLER_ARGS
 	}
 }
 
-SYSCTL_PROC(_hw_sensors, OID_AUTO, eeprom_diag, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
-    0, eeprom_diag_sysctl, "A", "diagnostic EEPROM reader on the streaming lens: write \"address offset length\" in hex (length up to 1024), read for \"busy\" or \"ok|err address offset length hex\"");
+SYSCTL_PROC(_hw_sensors, OID_AUTO, eeprom_diag, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL,
+    0, eeprom_diag_sysctl, "A", "root-only diagnostic EEPROM reader on the streaming lens: write \"address offset length\" in hex (length up to 1024), read for \"busy\" or \"ok|err address offset length hex\"");
 
 static void
 eeprom_diag_service(void)
