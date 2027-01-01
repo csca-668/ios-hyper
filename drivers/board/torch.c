@@ -42,8 +42,10 @@
  *
  * Limits, whatever asks: Android's current at most; the light on for torch_max_s at a time at most
  * (default 30, never more than 120), after which it stays off until it is asked for anew (0, then
- * more); while it is on, ten times a second, the module's fault and over-temperature flags, the
- * PMIC's temperature alarm and the battery's temperature (at most 45 C; from the audio DSP's battery
+ * more); the photo flash at most 450 mA and 300 ms a pulse, with at least 1000 ms of rest between
+ * the ends of two pulses (a new request during that rest fails with EBUSY); while it is on, ten times
+ * a second, the module's fault and over-temperature flags, the PMIC's temperature alarm and the
+ * battery's temperature (at most 45 C; from the audio DSP's battery
  * manager with adsp=1, or the firmware's with battery=1; with neither the other two guard; one that
  * was known and is no longer reported, its source gone quiet, is trouble too): any of
  * them, a read that fails or a write that does not read back, and the light goes off and stays off
@@ -215,6 +217,12 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define PHOTO_FLASH_MA          450             /* the board's flash-max-microamp for the rear LED (0x6ddd0) */
 #define PHOTO_FLASH_UA          (PHOTO_FLASH_MA * 1000)
 #define PHOTO_FLASH_MAX_MS      300             /* the board's flash-max-timeout-us (0x493e0) */
+/*
+ * At least this long between the ends of two high-current pulses: 450 mA x 300 ms over a 1.3 s
+ * cycle is 104 mA average, under the 125 mA torch level.  (The LED module has no separate rest
+ * time in its device tree; this is the driver's own floor.)
+ */
+#define PHOTO_FLASH_REST_MS     1000
 #define PHOTO_ITARGET           ((PHOTO_FLASH_UA + IRES_UA / 2) / IRES_UA - 1)
 #define HOTTEST_BATTERY_C       45
 
@@ -532,6 +540,8 @@ static volatile uint32_t asked;                 /* how many times one was */
 static volatile uint32_t photo_ua;              /* the photo flash asked for last, 0 to PHOTO_FLASH_UA */
 static volatile uint32_t photo_asked;
 static uint32_t max_secs = 30;
+static volatile uint64_t photo_rest_until;     /* (now_ms) no new photo pulse before this; 0 at the start */
+static volatile uint64_t photo_refused_note;   /* (now_ms) when a refusal was last logged */
 
 static int
 torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
@@ -572,6 +582,8 @@ torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 /* the photo flash's own level, in microamps: 0 off, up to the board's 450 mA */
 static uint32_t photo_shown;
 
+static uint64_t now_ms(void);
+
 static int
 photo_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
@@ -588,7 +600,27 @@ photo_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
 			return error;
 		}
-		photo_ua = value > PHOTO_FLASH_UA ? PHOTO_FLASH_UA : value;
+		value = value > PHOTO_FLASH_UA ? PHOTO_FLASH_UA : value;
+		if (value != 0) {
+			uint64_t now = now_ms();
+			uint64_t until = __atomic_load_n(&photo_rest_until, __ATOMIC_SEQ_CST);
+
+			/*
+			 * A new level while a pulse is still lit is part of that pulse (the thread keeps
+			 * its 300 ms total).  Once it is dark, the next pulse waits out the rest.
+			 */
+			if (photo_shown == 0 && now < until) {
+				uint64_t last = __atomic_load_n(&photo_refused_note, __ATOMIC_RELAXED);
+
+				if (now - last >= 1000) {
+					__atomic_store_n(&photo_refused_note, now, __ATOMIC_RELAXED);
+					note("photo flash refused: the last pulse needs %llu ms more rest",
+					    (unsigned long long)(until - now));
+				}
+				return EBUSY;
+			}
+		}
+		photo_ua = value;
 		photo_asked++;
 	}
 	return 0;
@@ -639,6 +671,7 @@ serve(void)
 	uint64_t since = 0, last_look = 0;
 	bool waiting_for_off = false;           /* cut at the limit: dark until Darwin asks for 0 */
 	bool applied_photo = false;
+	bool photo_refused = false;
 	uint64_t photo_since = 0;
 	int major = cdevsw_add(-1, &torch_cdevsw);
 	int pmajor = cdevsw_add(-1, &photo_cdevsw);
@@ -650,8 +683,8 @@ serve(void)
 		return;
 	}
 	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch and /dev/hakios-flash) from here on, until the run ends: torch at "
-	    "most %u mA, %u s; photo flash at most %u mA, %u ms per pulse\n", ANDROID_TORCH_MA, max_secs, PHOTO_FLASH_MA,
-	    PHOTO_FLASH_MAX_MS);
+	    "most %u mA, %u s; photo flash at most %u mA, %u ms per pulse, %u ms rest between pulses\n", ANDROID_TORCH_MA,
+	    max_secs, PHOTO_FLASH_MA, PHOTO_FLASH_MAX_MS, PHOTO_FLASH_REST_MS);
 	while (!broken) {
 		uint64_t now = now_ms();
 		uint32_t pua = photo_ua;
@@ -661,6 +694,24 @@ serve(void)
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			break;                  /* (the run's end has the light now: hakios_torch_quiesce()) */
+		}
+		/*
+		 * The authoritative rest check: even a write that slipped in during the off transition
+		 * cannot start another photo pulse here until the rest has passed.
+		 */
+		if (pua != 0 && !applied_photo) {
+			uint64_t until = __atomic_load_n(&photo_rest_until, __ATOMIC_SEQ_CST);
+
+			if (now < until) {
+				photo_ua = 0;
+				pua = 0;
+				if (!photo_refused) {
+					photo_refused = true;
+					note("photo flash refused: %llu ms of rest remain", (unsigned long long)(until - now));
+				}
+			} else {
+				photo_refused = false;
+			}
 		}
 		if (pua != 0) {
 			if (photo_since == 0) {
@@ -685,6 +736,10 @@ serve(void)
 		}
 		if (want != applied || photo != applied_photo) {
 			if (want == 0 ? dark() : light(want, photo)) {
+				if (applied_photo && !photo) {
+					__atomic_store_n(&photo_rest_until, now + PHOTO_FLASH_REST_MS, __ATOMIC_SEQ_CST);
+					note("photo flash rest: %u ms", PHOTO_FLASH_REST_MS);
+				}
 				if (applied == 0) {
 					since = now;
 					times++;

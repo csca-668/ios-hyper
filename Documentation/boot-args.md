@@ -466,7 +466,7 @@ beside the code, so the file named in each heading has the full explanation.
 | --- | --- |
 | `torch` | What Darwin's flashlight is on this machine: the loader says the camera has a flash (with torch=N, /product/camera "flash": MobileGestalt's camera-flash, Control Center's flashlight button), and libhakios-media.dylib in mediaserverd hands FigFlashlight, which finds no camera here, a device of ours w… |
 | `torch_linux_faults` | torch_linux_faults=0\|1 chooses; by default arbiter version 8 means Linux's reading. |
-| `torch_max_s` | The light on for torch_max_s at a time at most (default 30, never more than 120), after which it stays off until it is asked for anew (0, then more); while it is on, ten times a second, the module's fault and over-temperature flags, the PMIC's temperature alarm and the battery's temperature (at most… |
+| `torch_max_s` | The light on for torch_max_s at a time at most (default 30, never more than 120), after which it stays off until it is asked for anew (0, then more); the photo flash at most 450 mA and 300 ms a pulse, with at least 1000 ms of rest between the ends of two pulses (a new request during that rest fails… |
 | `torch_secs` | The light on once at Android's torch current for torch_secs (default 2), then off, every write read back |
 
 ### `bsd/dev/board/virtio_sound.c`
