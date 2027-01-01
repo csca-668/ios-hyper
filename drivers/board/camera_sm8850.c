@@ -3068,6 +3068,98 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, tele_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     "far DAC, near DAC");
 
 /*
+ * (2027-01-01) The four modules' per-unit lens shading calibration, read once per boot when their lens starts.
+ * It is the same block in all four EEPROMs: valid flag 0x60, data 0x61..0x74c, checksum 0x74d; a 4-byte header
+ * 01 55 00 00 and 884 big-endian 16-bit values, R/Gr/Gb/B interleaved for each cell of a 17 x 13 grid.  The value
+ * is the module's relative sensitivity in 0..1023 (centre 1023, corners lower: about 130-150 front/ultra,
+ * 170-190 wide, 420-460 tele), so the gain the ISP applies is 1023 / value.  hw.sensors.lsc_cal gives the
+ * streaming lens's sensor number and the 1772-byte block as hex to the camera's userland, which applies it
+ * instead of the tuning's nominal lens shading (isp_tune()).
+ */
+#define LSC_BLOCK_OFF           0x61u
+#define LSC_BLOCK_LEN           1772u
+static uint8_t lens_lsc[4][LSC_BLOCK_LEN];
+static bool lens_lsc_ok[4];
+
+static bool
+lens_lsc_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return false;
+	}
+	idx = (unsigned)(cur - links);
+	if (lens_lsc_ok[idx]) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i], flag = 0, ck = 0;
+		uint32_t sum = 0;
+
+		if (!eeprom_read(a, 0x60, &flag, 1) || flag != 1) {
+			continue;
+		}
+		if (!eeprom_read(a, LSC_BLOCK_OFF, lens_lsc[idx], LSC_BLOCK_LEN) ||
+		    !eeprom_read(a, 0x74d, &ck, 1)) {
+			continue;
+		}
+		if (lens_lsc[idx][0] != 0x01 || lens_lsc[idx][1] != 0x55) {
+			continue;
+		}
+		for (unsigned k = 0; k < LSC_BLOCK_LEN; k++) {
+			sum += lens_lsc[idx][k];
+		}
+		if (sum % 0xff + 1 != ck) {
+			continue;
+		}
+		OSMemoryBarrier();
+		lens_lsc_ok[idx] = true;
+		{
+			const uint8_t *p = lens_lsc[idx] + 4;
+			uint32_t centre_r = (uint32_t)p[2 * (4 * 110)] << 8 | p[2 * (4 * 110) + 1];
+			uint32_t corner_r = (uint32_t)p[0] << 8 | p[1];
+
+			say("lens: %s: lens shading from the EEPROM at 0x%02x: 884 values (R centre %u, corner %u)\n",
+			    cur->name, a, centre_r, corner_r);
+		}
+		return true;
+	}
+	say("lens: %s: no lens shading in an EEPROM: the tuning's shading stays\n", cur->name);
+	return false;
+}
+
+static int
+lsc_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[2 * LSC_BLOCK_LEN + 16];
+	unsigned idx;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_lsc_ok[idx]) {
+		return ENOENT;
+	}
+	n = snprintf(text, sizeof(text), "%u ", cur->ios);
+	for (unsigned i = 0; i < LSC_BLOCK_LEN; i++) {
+		static const char hexd[] = "0123456789abcdef";
+
+		text[n++] = hexd[lens_lsc[idx][i] >> 4];
+		text[n++] = hexd[lens_lsc[idx][i] & 15];
+	}
+	text[n] = 0;
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, lsc_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, lsc_cal_sysctl, "A", "the streaming lens's EEPROM lens-shading block: sensor number and 1772 bytes as hex");
+
+/*
  * (2027-01-01) hw.sensors.eeprom_diag: a diagnostic reader for the EEPROM calibration work (AWB/LSC/PDAF
  * blocks, module data).  The camera buses are bit-banged without a lock and the streaming thread is the
  * one that uses them, so a sysctl WRITE only queues a request, "<address> <offset> <length>" (hex,
@@ -3885,6 +3977,7 @@ lens_start(uint32_t pos)
 	}
 	/* (the AF calibration block of front/ultra/wide; the telephoto reads its own together with OIS) */
 	(void)lens_cal_read();
+	(void)lens_lsc_read();
 	to = lens_code_at(pos);
 	if (cur == &links[0] || cur == &links[1]) {
 		if (!pd9302ab_start(pos)) {

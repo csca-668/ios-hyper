@@ -1293,26 +1293,64 @@ tune_blend(const struct isp_tune_set *set, float lux_index, float cct, size_t fl
 }
 
 void
+isp_set_unit_lsc(struct isp *isp, const uint8_t *block, size_t len)
+{
+	const int cells = 4 * LSC_H * LSC_W;
+
+	if (block == NULL || len != (size_t)(4 + 2 * cells) || block[0] != 0x01 || block[1] != 0x55) {
+		isp->unit_lsc_ok = false;
+		return;
+	}
+	for (int i = 0; i < cells; i++) {
+		uint32_t v = (uint32_t)block[4 + 2 * i] << 8 | block[5 + 2 * i];
+
+		if (v == 0 || v > 1023) {
+			isp->unit_lsc_ok = false;
+			return;
+		}
+		isp->unit_lsc[i] = (uint16_t)v;
+	}
+	isp->unit_lsc_ok = true;
+}
+
+void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {
 	const struct isp_tuning *t = isp->tuning;
 	float m[9], g[4 * LSC_H * LSC_W];
 	const int grid = LSC_H * LSC_W;
 
-	if (t == NULL) {
-		return;
+	if (t != NULL) {
+		tune_blend(&t->ccm, lux_index, cct, 9, m);
+		isp_set_ccm(isp, m);
 	}
-	tune_blend(&t->ccm, lux_index, cct, 9, m);
-	isp_set_ccm(isp, m);
-	tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
-	for (int gy = 0; gy < LSC_H; gy++) {
-		for (int gx = 0; gx < LSC_W; gx++) {
-			int at = gy * LSC_W + gx;
+	if (isp->unit_lsc_ok) {
+		/*
+		 * (2027-01-01) The module's own EEPROM shading (1023 / relative sensitivity) over the tuning's
+		 * nominal mesh: the tuning's four grids are the average module's, the EEPROM's are this lens's.
+		 */
+		for (int gy = 0; gy < LSC_H; gy++) {
+			for (int gx = 0; gx < LSC_W; gx++) {
+				int at = gy * LSC_W + gx;
 
-			isp->lsc.gain[0][gy][gx] = g[at];
-			isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
-			isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+				isp->lsc.gain[0][gy][gx] = 1023.0f / isp->unit_lsc[4 * at];
+				isp->lsc.gain[1][gy][gx] = (1023.0f / isp->unit_lsc[4 * at + 1] +
+				    1023.0f / isp->unit_lsc[4 * at + 2]) / 2;
+				isp->lsc.gain[2][gy][gx] = 1023.0f / isp->unit_lsc[4 * at + 3];
+			}
 		}
+		isp->lsc.on = true;
+	} else if (t != NULL) {
+		tune_blend(&t->lsc, lux_index, cct, 4 * (size_t)grid, g);
+		for (int gy = 0; gy < LSC_H; gy++) {
+			for (int gx = 0; gx < LSC_W; gx++) {
+				int at = gy * LSC_W + gx;
+
+				isp->lsc.gain[0][gy][gx] = g[at];
+				isp->lsc.gain[1][gy][gx] = (g[grid + at] + g[2 * grid + at]) / 2;
+				isp->lsc.gain[2][gy][gx] = g[3 * grid + at];
+			}
+		}
+		isp->lsc.on = true;
 	}
-	isp->lsc.on = true;
 }

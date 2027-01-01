@@ -2518,6 +2518,86 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
  * told apart by the kernel's sensor number. A tuning file hot-deployed in the persistent directory is read
  * first; the build's generated copy is the /hakios/fw fallback.
  */
+static int
+hex_value(char c)
+{
+	if (c >= '0' && c <= '9') {
+		return c - '0';
+	}
+	if (c >= 'a' && c <= 'f') {
+		return c - 'a' + 10;
+	}
+	if (c >= 'A' && c <= 'F') {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+/*
+ * (2027-01-01) The lens's own shading, out of its EEPROM (drivers/board/camera_sm8850.c: hw.sensors.lsc_cal, the
+ * streaming lens and its 1772-byte block as hex).  The kernel read the block before this sensor's stream began,
+ * so its first frame has it; a changed sensor number or an unreadable block leaves the tuning's shading.
+ */
+static void
+load_unit_lsc(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	uint8_t block[1772];
+	char text[4096], *end;
+	size_t len = sizeof(text) - 1;
+	unsigned long sensor;
+	int error;
+
+	isp_set_unit_lsc(isp, NULL, 0);
+	error = sysctlbyname("hw.sensors.lsc_cal", text, &len, NULL, 0);
+	if (error != 0) {
+		say("the %s's lens shading: hw.sensors.lsc_cal read failed: %s", f->chip, strerror(error));
+		return;
+	}
+	if (len >= sizeof(text)) {
+		len = sizeof(text) - 1;
+	}
+	text[len] = '\0';
+	sensor = strtoul(text, &end, 10);
+	if (end == text || *end != ' ') {
+		say("the %s's lens shading: hw.sensors.lsc_cal malformed: %.60s", f->chip, text);
+		return;
+	}
+	if (sensor != f->sensor) {
+		say("the %s's lens shading: hw.sensors.lsc_cal is for sensor %lu, the frame's is %u", f->chip, sensor,
+		    f->sensor);
+		return;
+	}
+	{
+		const char *h = end + 1;
+		size_t n = strcspn(h, "\r\n");
+
+		if (n < 2 * sizeof(block)) {
+			say("the %s's lens shading: hw.sensors.lsc_cal has %zu hex digits, expected %zu", f->chip, n,
+			    2 * sizeof(block));
+			return;
+		}
+		for (size_t i = 0; i < sizeof(block); i++) {
+			int hi = hex_value(h[2 * i]), lo = hex_value(h[2 * i + 1]);
+
+			if (hi < 0 || lo < 0) {
+				say("the %s's lens shading: hw.sensors.lsc_cal has a non-hex byte at %zu", f->chip, i);
+				return;
+			}
+			block[i] = (uint8_t)(hi << 4 | lo);
+		}
+	}
+	isp_set_unit_lsc(isp, block, sizeof(block));
+	if (isp->unit_lsc_ok) {
+		const int at = 4 * ((LSC_H / 2) * LSC_W + LSC_W / 2);
+
+		say("the %s's lens shading from its EEPROM: 884 values; R gain centre %.2f, corner %.2f; B centre %.2f, corner %.2f",
+		    f->chip, 1023.0f / isp->unit_lsc[at], 1023.0f / isp->unit_lsc[0], 1023.0f / isp->unit_lsc[at + 3],
+		    1023.0f / isp->unit_lsc[3]);
+	} else {
+		say("the %s's lens shading: its EEPROM block was not valid; the tuning's shading stays", f->chip);
+	}
+}
+
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 {
@@ -2550,6 +2630,7 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 		isp_set_ccm(isp, (const float[9]){ 1.70f, -0.55f, -0.15f, -0.25f, 1.55f, -0.30f, 0.00f, -0.60f, 1.60f });
 		isp->lsc.on = false;
 	}
+	load_unit_lsc(isp, f);
 }
 
 /* a frame's header as the one its buffer was sized by: whatever the buffer's size and the ISP's reading follow from */
