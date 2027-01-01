@@ -661,6 +661,7 @@ struct stream {
 	int32_t         ae_max_gain;    /* (AEMaxGain, in the frames' 1/256 gain units; 0: not set) */
 	bool            chroma_nr;      /* (ChromaNoiseReductionEnabled) */
 	bool            temporal_nr;    /* (TemporalNoiseReductionEnabled) */
+	bool            meter_center;   /* AEMeteringMode Face/Center/Spot */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
@@ -1115,7 +1116,23 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		    on ? "on" : "off");
 		return 0;
 	}
-	if (key_is(key, "AEMeteringMode") || key_is(key, "MaxIntegrationTime") || key_is(key, "LimitAERange")) {
+	if (key_is(key, "AEMeteringMode")) {
+		char text[64] = "";
+		bool center = false;
+
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &n);
+			snprintf(text, sizeof(text), "%lld", (long long)n);
+		}
+		center = strstr(text, "Face") != NULL || strstr(text, "Center") != NULL || strstr(text, "Spot") != NULL;
+		s->meter_center = center;
+		say("ae: AEMeteringMode \"%s\" (centre-weighted green %s)", text, center ? "on" : "off");
+		return 0;
+	}
+	if (key_is(key, "MaxIntegrationTime") || key_is(key, "LimitAERange")) {
 		say_once("stream: set (not used)", key, value);
 		return 0;
 	}
@@ -3504,6 +3521,7 @@ worker(void *context)
 		isp.ae_max_gain = s->ae_max_gain;
 		isp.chroma_nr = s->chroma_nr;
 		isp.temporal_nr = s->temporal_nr;
+		isp.meter_center = s->meter_center;
 		isp.denoise = !nv12 && s->chroma_nr ? hyperos_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));

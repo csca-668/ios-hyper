@@ -16,6 +16,7 @@
 
 struct isp_stats {
 	double          mean[3];        /* R, G, B above black, in 10-bit steps */
+	double          center[3];      /* R, G, B with the central half of the frame weighted twice (face metering) */
 	double          bright;         /* the level of green that 1 % of the cells are above */
 	uint32_t        hist[64];       /* green above black, 16 steps a bin */
 	uint32_t        cells;
@@ -83,6 +84,7 @@ struct isp {
 	bool            ae_lock_prev;   /* (was locked on the previous frame; edge detection) */
 	int32_t         ae_max_gain;    /* (AEMaxGain in the frames' gain units; 0 leaves the sensor's gain_max) */
 	bool            chroma_nr, temporal_nr; /* (the stream's noise-reduction switches) */
+	bool            meter_center;   /* AEMeteringMode Face/Center/Spot: use the centre-weighted green mean */
 	float           denoise;        /* (still-image NR strength from HyperOS's per-lens noise curves; 0: off) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */

@@ -145,6 +145,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 {
 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 };
+	double csum[3] = { 0, 0, 0 }, cweight = 0;
 	float gains[3] = { 1, 1, 1 };
 	int r, b;
 
@@ -166,6 +167,13 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 			sum[0] += v[r];
 			sum[1] += g;
 			sum[2] += v[b];
+			/* (the central half of the frame counts twice for the camera's face metering) */
+			double w = (cx >= cells_w / 4 && cx < cells_w * 3 / 4 && cy >= cells_h / 4 && cy < cells_h * 3 / 4) ? 2.0 : 1.0;
+
+			cweight += w;
+			csum[0] += w * v[r];
+			csum[1] += w * g;
+			csum[2] += w * v[b];
 			/*
 			 * The white balance leaves out a cell with a colour near white -- a lamp, a screen:
 			 * green, the most sensitive, stops there first and the cell would count as magenta --
@@ -213,6 +221,7 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 	}
 	for (int c = 0; c < 3; c++) {
 		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
+		s->center[c] = cweight > 0 ? csum[c] / cweight : 0;
 	}
 	for (int c = 0; c < 2; c++) {
 		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
@@ -237,7 +246,8 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
 	double bias = isp->exposure_bias;
-	double target, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double target, green = (isp->meter_center ? s->center[1] : s->mean[1]) * isp->digital;
+	double mean = green > 0.5 ? green : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin;
 	/*
