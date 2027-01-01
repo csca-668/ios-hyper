@@ -48,6 +48,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/vnode.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/stat.h>
@@ -2463,6 +2464,10 @@ cam_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 	lck_mtx_lock(cam_mtx);
 	rseq = cam_reader_seq(pid);
+	if ((ioflag & IO_NDELAY) && (ready_idx < 0 || (!header_only && ready_seq == *rseq))) {
+		lck_mtx_unlock(cam_mtx);
+		return EAGAIN;  /* (the HAL polls while it renders a lens-switch transition) */
+	}
 	while (!cam_fault && (ready_idx < 0 || (!header_only && ready_seq == *rseq))) {
 		if (msleep(&ready_seq, cam_mtx, PCATCH, "hakcam", &ts) != 0) {
 			break;

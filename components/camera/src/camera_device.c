@@ -3492,6 +3492,127 @@ reopen_after_fault(struct stream *s, int *device, unsigned *reopens)
 	return true;
 }
 
+
+/*
+ * A lens switch stops the old sensor and waits 0.7-1.6 s for the new sensor to start.  Keep the
+ * cached last live frame and render it in this worker thread with a gentle zoom while polling the
+ * kernel non-blocking.  The first four frames of the new sensor are processed for AE/AWB but not
+ * delivered; the zoom then eases from its current factor back to 1.0 on live frames.
+ */
+struct zoom_transition {
+	bool active;
+	uint8_t *data;
+	struct isp isp;
+	CFDictionaryRef metadata;
+	uint64_t started, sequence;
+	unsigned frames;
+};
+
+static float
+zoom_transition_factor(uint64_t elapsed_ms)
+{
+	return 1.0f + 0.10f * (1.0f - expf(-(float)elapsed_ms / 450.0f));
+}
+
+static bool
+zoom_transition_render(struct stream *s, struct zoom_transition *tr)
+{
+	/*
+	 * deliver()'s GPU path reads the frame from the address of its header: header and pixels must
+	 * be one block.  The cached frame is that block, so write the new time and sequence into its
+	 * header in place and hand deliver() the block's own pointer, never a copy on the stack.
+	 */
+	struct hakios_camera_frame *f;
+	struct isp isp;
+	const uint8_t *raw;
+	uint64_t now;
+	bool gave = false;
+
+	if (!tr->active || tr->data == NULL) {
+		return false;
+	}
+	f = (struct hakios_camera_frame *)tr->data;
+	now = mach_absolute_time();
+	f->time = now;
+	f->sequence = tr->sequence++;
+	raw = tr->data + f->header_bytes;
+	isp = tr->isp;
+	isp.zoom *= zoom_transition_factor(ms_since(tr->started));
+	pthread_mutex_lock(&s->lock);
+	if (s->graph_running) {
+		for (int i = 0; i < OUTPUTS; i++) {
+			struct output *out = &s->out[i];
+
+			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0) ||
+			    strcmp(out->name, "StillImage") == 0) {
+				continue;
+			}
+			if (deliver(s, out, &isp, f, raw, tr->metadata)) {
+				gave = true;
+			}
+		}
+	}
+	pthread_mutex_unlock(&s->lock);
+	if (gave) {
+		if (tr->frames == 0) {
+			say("zoom transition: first cached frame delivered");
+		}
+		tr->frames++;
+	}
+	return gave;
+}
+
+static bool
+zoom_transition_begin(struct stream *s, struct zoom_transition *tr, const struct isp *isp,
+    const struct hakios_camera_frame *f, const uint8_t *buffer, size_t bytes, uint32_t target)
+{
+	if (tr->active || buffer == NULL || bytes < sizeof(*f) || f->header_bytes > bytes) {
+		return false;
+	}
+	tr->data = malloc(bytes);
+	if (tr->data == NULL) {
+		say("zoom transition: no memory for the cached frame; switching without the animation");
+		return false;
+	}
+	memcpy(tr->data, buffer, bytes);
+	tr->isp = *isp;
+	tr->started = mach_absolute_time();
+	tr->sequence = f->sequence + 1;
+	tr->frames = 0;
+	tr->metadata = NULL;
+	pthread_mutex_lock(&s->metadata_lock);
+	if (s->metadata != NULL) {
+		tr->metadata = (CFDictionaryRef)CFRetain(s->metadata);
+	}
+	pthread_mutex_unlock(&s->metadata_lock);
+	tr->active = true;
+	say("zoom transition: cached frame from sensor %u for sensor %u, zoom %.2f", f->sensor, target, isp->zoom);
+	return true;
+}
+
+static float
+zoom_transition_end(struct zoom_transition *tr)
+{
+	uint64_t elapsed;
+	float factor;
+
+	if (!tr->active) {
+		return 1.0f;
+	}
+	elapsed = ms_since(tr->started);
+	factor = zoom_transition_factor(elapsed);
+	say("zoom transition: %u frames over %llu ms, returning to live at zoom factor %.3f", tr->frames,
+	    (unsigned long long)elapsed, factor);
+	free(tr->data);
+	tr->data = NULL;
+	if (tr->metadata != NULL) {
+		CFRelease(tr->metadata);
+		tr->metadata = NULL;
+	}
+	tr->active = false;
+	return factor;
+}
+
 static void *
 worker(void *context)
 {
@@ -3514,6 +3635,11 @@ worker(void *context)
 	unsigned head_read_count = 0, data_read_count = 0;
 	double last_ae_ns = 0.0;
 	unsigned sensor_frames = 0;
+	struct zoom_transition transition = { 0 };
+	uint32_t zoom_switch_target = 0, zoom_warmup_left = 0;
+	float zoom_settle_from = 1.0f;
+	uint64_t zoom_settle_at = 0;
+	int dev_flags = -1;
 	struct af af = { .wait_override = 0 };
 	struct focus_cmdid_echo cmd_echo = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
@@ -3534,6 +3660,7 @@ worker(void *context)
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
 	}
+	dev_flags = fcntl(device, F_GETFL, 0);
 	s->video_recording = false;
 	if (s->awb_locked_by_video) {
 		s->awb_locked = false;
@@ -3568,6 +3695,7 @@ worker(void *context)
 #endif
 	while (__atomic_load_n(&s->running, __ATOMIC_ACQUIRE) && failures < 5) {
 		ssize_t n;
+		bool hold_live = false;
 
 #ifdef HAKIOS_IOS27
 		/* (12-03) another back sensor asked for and no frame of it in 5 s: given up, the wide again (see alt_failed) */
@@ -3583,6 +3711,15 @@ worker(void *context)
 			(void)write(device, &sw, sizeof(sw));
 		}
 #endif
+		if (transition.active && ms_since(transition.started) >= 2500) {
+			(void)zoom_transition_end(&transition);
+			if (dev_flags >= 0) {
+				(void)fcntl(device, F_SETFL, dev_flags);
+			}
+			say("zoom transition: sensor %u did not arrive in 2.5 s; live frames continue", zoom_switch_target);
+			zoom_switch_target = 0;
+			zoom_warmup_left = 0;
+		}
 
 		if (buffer == NULL) {
 			uint64_t read_began = mach_absolute_time();
@@ -3670,6 +3807,11 @@ worker(void *context)
 			continue;
 		}
 		if (n != (ssize_t)bytes) {
+			if (n < 0 && errno == EAGAIN && transition.active) {
+				(void)zoom_transition_render(s, &transition);
+				usleep(16000);
+				continue;
+			}
 			if (n < 0 && errno == EIO && reopen_after_fault(s, &device, &reopens)) {
 				frame_free(buffer);
 				buffer = NULL;
@@ -3687,6 +3829,33 @@ worker(void *context)
 			continue;
 		}
 		failures = 0;
+		if (zoom_switch_target != 0) {
+			if (f->sensor != zoom_switch_target) {
+				/* old sensor still finishing: keep the cached picture zooming while it is drained */
+				(void)zoom_transition_render(s, &transition);
+				usleep(16000);
+				continue;
+			}
+			if (zoom_warmup_left > 0) {
+				/* warm-up frames from the new sensor: AE/AWB learn from them, but they are not shown */
+				zoom_warmup_left--;
+				hold_live = true;
+				if (zoom_warmup_left == 0) {
+					say("zoom switch: sensor %u warm-up done, its next frame is live", f->sensor);
+				}
+			} else {
+				float factor = zoom_transition_end(&transition);
+
+				if (dev_flags >= 0) {
+					(void)fcntl(device, F_SETFL, dev_flags);
+				}
+				if (factor > 1.001f) {
+					zoom_settle_from = factor;
+					zoom_settle_at = mach_absolute_time();
+				}
+				zoom_switch_target = 0;
+			}
+		}
 
 #ifdef HAKIOS_IOS27
 		/*
@@ -3733,6 +3902,10 @@ worker(void *context)
 				stale = 0;
 				say("zoom %.2fx: to the %s (kernel sensor %u)", s->zoom, alt_name(want), sw.a);
 				(void)write(device, &sw, sizeof(sw));
+				if (sw.a != f->sensor) {
+					zoom_switch_target = sw.a;
+					zoom_warmup_left = 4;
+				}
 			}
 		}
 #endif
@@ -3823,6 +3996,17 @@ worker(void *context)
 #else
 		isp.zoom = s->camera->front ? s->zoom : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
 #endif
+		if (zoom_settle_from > 1.001f) {
+			uint64_t elapsed = ms_since(zoom_settle_at);
+
+			if (elapsed >= 220) {
+				zoom_settle_from = 1.0f;
+			} else {
+				float t = (float)elapsed / 220.0f, ease = t * t * (3.0f - 2.0f * t);
+
+				isp.zoom *= zoom_settle_from + (1.0f - zoom_settle_from) * ease;
+			}
+		}
 		isp.turned = f->upside_down;
 		isp.exposure_bias = s->exposure_bias;
 		isp.ae_locked = s->ae_locked;
@@ -3930,6 +4114,7 @@ worker(void *context)
 			s->metadata = CFRetain(metadata);
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
+		if (!hold_live) {
 		pthread_mutex_lock(&s->lock);
 		if (s->flash_on && s->stills_wanted == 0) {
 			flash_level_set(s, 0.0f);
@@ -3970,6 +4155,7 @@ worker(void *context)
 			}
 		}
 		pthread_mutex_unlock(&s->lock);
+		}
 		if (metadata != NULL) {
 			CFRelease(metadata);
 		}
@@ -4011,6 +4197,23 @@ worker(void *context)
 			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity, isp.digital, st.mean[1],
 			    s->exposure_bias, s->ae_locked ? " (AE locked)" : "", isp.wb[0], isp.wb[2],
 			    s->awb_locked ? " (AWB locked)" : "", lux, cct);
+		}
+		if (zoom_switch_target != 0 && !transition.active && f->sensor != zoom_switch_target) {
+			if (!s->graph_running || !zoom_transition_begin(s, &transition, &isp, f, buffer, bytes, zoom_switch_target)) {
+				zoom_switch_target = 0;
+				zoom_warmup_left = 0;
+			} else if (dev_flags >= 0) {
+				(void)fcntl(device, F_SETFL, dev_flags | O_NONBLOCK);
+			}
+		} else if (transition.active && hold_live) {
+			(void)zoom_transition_render(s, &transition);
+			usleep(16000);
+		}
+	}
+	if (transition.active) {
+		(void)zoom_transition_end(&transition);
+		if (dev_flags >= 0) {
+			(void)fcntl(device, F_SETFL, dev_flags);
 		}
 	}
 	frame_free(buffer);
