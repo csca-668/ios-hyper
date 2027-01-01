@@ -678,6 +678,7 @@ struct stream {
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
+	int             flash;          /* /dev/hakios-flash: the still photograph's photo-flash channel */
 	float           torch_level;    /* the last TorchLevel asked for (0: off; TorchActive) */
 	bool            flash_on;       /* the LED is on for a photograph asked for by StillImageCaptureNow */
 	unsigned        flash_wait;     /* frames left before that frame is taken (the exposure after the LED came on) */
@@ -901,6 +902,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 
 static void torch_set(struct stream *s, CFTypeRef value);
 static void torch_level_set(struct stream *s, float level);
+static void flash_level_set(struct stream *s, float level);
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -1227,7 +1229,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (flash) {
 			s->flash_on = true;
 			s->flash_wait = 2;
-			torch_level_set(s, 1.0f);
+			flash_level_set(s, 1.0f);
 		}
 		pthread_mutex_unlock(&s->lock);
 		if (flash) {
@@ -1336,6 +1338,31 @@ torch_set(struct stream *s, CFTypeRef value)
 		CFNumberGetValue(value, kCFNumberFloatType, &level);
 	}
 	torch_level_set(s, level);
+}
+
+/* the still photograph's flash: 0 off or the board's 450 mA pulse through /dev/hakios-flash */
+static void
+flash_level_set(struct stream *s, float level)
+{
+	uint32_t microamps;
+	ssize_t written;
+
+	level = level < 0 ? 0 : level > 1 ? 1 : level;
+	microamps = (uint32_t)(level * 450000.0f + 0.5f);
+	if (s->flash < 0) {
+		s->flash = open("/dev/hakios-flash", O_WRONLY);
+		if (s->flash < 0) {
+			say("the photo flash at %u mA NOT TAKEN (no /dev/hakios-flash: %s)", microamps / 1000, strerror(errno));
+			return;
+		}
+	}
+	written = write(s->flash, &microamps, sizeof(microamps));
+	if (written != (ssize_t)sizeof(microamps)) {
+		say("the photo flash at %u mA NOT TAKEN (the kernel refused it: %s)", microamps / 1000,
+		    written < 0 ? strerror(errno) : "short write");
+	} else {
+		say("the photo flash at %u mA", microamps / 1000);
+	}
 }
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
@@ -3541,7 +3568,7 @@ worker(void *context)
 		}
 		pthread_mutex_lock(&s->lock);
 		if (s->flash_on && s->stills_wanted == 0) {
-			torch_level_set(s, 0.0f);
+			flash_level_set(s, 0.0f);
 			s->flash_on = false;
 		}
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
@@ -3565,7 +3592,7 @@ worker(void *context)
 					s->flash_wait--;
 					continue;
 				}
-				torch_level_set(s, 0.0f);
+				flash_level_set(s, 0.0f);
 				s->flash_on = false;
 				say("stream: still flash off, this is the exposure");
 			}
@@ -3843,11 +3870,14 @@ stream_finalize(CMBaseObjectRef o)
 		CFRelease(s->metadata);
 	}
 	if (s->torch >= 0) {
+		close(s->torch);
+	}
+	if (s->flash >= 0) {
 		if (s->flash_on) {
-			torch_level_set(s, 0.0f);
+			flash_level_set(s, 0.0f);
 			s->flash_on = false;
 		}
-		close(s->torch);
+		close(s->flash);
 	}
 }
 
@@ -3880,6 +3910,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 	pthread_mutex_init(&s->lock, NULL);
 	pthread_mutex_init(&s->metadata_lock, NULL);
 	s->torch = -1;
+	s->flash = -1;
 	s->min_fps = 2;
 	s->zoom = camera->front ? 1.0f : BACK_BASE_ZOOM;      /* (the back opens at its 1x wide frame) */
 	s->af_window[0] = s->af_window[1] = 0.3f;

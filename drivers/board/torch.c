@@ -211,7 +211,11 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 
 #define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
 #define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
+#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the torch's most ever written */
+#define PHOTO_FLASH_MA          450             /* the board's flash-max-microamp for the rear LED (0x6ddd0) */
+#define PHOTO_FLASH_UA          (PHOTO_FLASH_MA * 1000)
+#define PHOTO_FLASH_MAX_MS      300             /* the board's flash-max-timeout-us (0x493e0) */
+#define PHOTO_ITARGET           ((PHOTO_FLASH_UA + IRES_UA / 2) / IRES_UA - 1)
 #define HOTTEST_BATTERY_C       45
 
 static const uint8_t writable_regs[] = {
@@ -443,9 +447,9 @@ configure(void)
 	return configured;
 }
 
-/* The light at `permille' of Android's current: its writes in its order. */
+/* The light at `permille' of Android's current (or the photo flash at up to 450 mA): its writes in its order. */
 static bool
-light(uint32_t permille)
+light(uint32_t permille, bool photo)
 {
 	uint32_t ua = ANDROID_TORCH_MA * 1000 * permille / 1000, code;
 	const char *why;
@@ -454,8 +458,8 @@ light(uint32_t permille)
 		ua = IRES_UA;           /* (the driver's least: one step) */
 	}
 	code = (ua + IRES_UA / 2) / IRES_UA - 1;
-	if (code > ANDROID_ITARGET) {
-		code = ANDROID_ITARGET;
+	if (code > (photo ? PHOTO_ITARGET : ANDROID_ITARGET)) {
+		code = photo ? PHOTO_ITARGET : ANDROID_ITARGET;
 	}
 	if (!lit && (why = trouble()) != NULL) {
 		note("not lit: %s", why);
@@ -523,8 +527,10 @@ dark(void)
 
 /* ---- torch=3: the light for Darwin --------------------------------------------------------------------- */
 
-static volatile uint32_t wanted;                /* the level asked for last, 0 to 1000 */
+static volatile uint32_t wanted;                /* the torch level asked for last, 0 to 1000 */
 static volatile uint32_t asked;                 /* how many times one was */
+static volatile uint32_t photo_ua;              /* the photo flash asked for last, 0 to PHOTO_FLASH_UA */
+static volatile uint32_t photo_asked;
 static uint32_t max_secs = 30;
 
 static int
@@ -563,6 +569,42 @@ torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return uiomove((caddr_t)&value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
 }
 
+/* the photo flash's own level, in microamps: 0 off, up to the board's 450 mA */
+static uint32_t photo_shown;
+
+static int
+photo_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uint32_t value;
+	int error;
+
+	if (broken) {
+		return ENXIO;
+	}
+	if (uio_resid(uio) < (user_ssize_t)sizeof(value)) {
+		return EINVAL;
+	}
+	while (uio_resid(uio) >= (user_ssize_t)sizeof(value)) {
+		if ((error = uiomove((caddr_t)&value, sizeof(value), uio)) != 0) {
+			return error;
+		}
+		photo_ua = value > PHOTO_FLASH_UA ? PHOTO_FLASH_UA : value;
+		photo_asked++;
+	}
+	return 0;
+}
+
+static int
+photo_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	uint32_t value = photo_shown;
+
+	if (uio_offset(uio) != 0) {
+		return 0;
+	}
+	return uiomove((caddr_t)&value, (int)MIN(sizeof(value), (size_t)uio_resid(uio)), uio);
+}
+
 static int
 torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
 {
@@ -571,6 +613,12 @@ torch_open(__unused dev_t dev, __unused int flags, __unused int type, __unused s
 
 static const struct cdevsw torch_cdevsw = {
 	.d_open = torch_open, .d_close = torch_open, .d_read = torch_read, .d_write = torch_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
+	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
+};
+
+static const struct cdevsw photo_cdevsw = {
+	.d_open = torch_open, .d_close = torch_open, .d_read = photo_read, .d_write = photo_write,
 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
 	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 };
@@ -590,42 +638,68 @@ serve(void)
 	uint32_t applied = 0, times = 0, cut = 0;
 	uint64_t since = 0, last_look = 0;
 	bool waiting_for_off = false;           /* cut at the limit: dark until Darwin asks for 0 */
+	bool applied_photo = false;
+	uint64_t photo_since = 0;
 	int major = cdevsw_add(-1, &torch_cdevsw);
+	int pmajor = cdevsw_add(-1, &photo_cdevsw);
 
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch") == NULL) {
-		say("torch: /dev/hakios-torch cannot be made\n");
+	if (major < 0 || pmajor < 0 ||
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-torch") == NULL ||
+	    devfs_make_node(makedev(pmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-flash") == NULL) {
+		say("torch: /dev/hakios-torch or /dev/hakios-flash cannot be made\n");
 		return;
 	}
-	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, at most %u s "
-	    "at a time\n", ANDROID_TORCH_MA, max_secs);
+	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch and /dev/hakios-flash) from here on, until the run ends: torch at "
+	    "most %u mA, %u s; photo flash at most %u mA, %u ms per pulse\n", ANDROID_TORCH_MA, max_secs, PHOTO_FLASH_MA,
+	    PHOTO_FLASH_MAX_MS);
 	while (!broken) {
-		uint32_t want = wanted;
 		uint64_t now = now_ms();
+		uint32_t pua = photo_ua;
+		uint32_t want;
+		bool photo = false;
 
 		__atomic_store_n(&writing, true, __ATOMIC_SEQ_CST);
 		if (__atomic_load_n(&leaving, __ATOMIC_SEQ_CST)) {
 			break;                  /* (the run's end has the light now: hakios_torch_quiesce()) */
 		}
-
+		if (pua != 0) {
+			if (photo_since == 0) {
+				photo_since = now;
+			}
+			if (now - photo_since >= PHOTO_FLASH_MAX_MS) {
+				photo_ua = 0;
+				pua = 0;
+				note("photo flash at its %u ms limit: off", PHOTO_FLASH_MAX_MS);
+			}
+		} else {
+			photo_since = 0;
+		}
+		want = pua != 0 ? (pua + 124) / 125 : wanted;
+		photo = pua != 0;
 		if (want == 0) {
 			waiting_for_off = false;
 		}
 		if (waiting_for_off) {
 			want = 0;
+			photo = false;
 		}
-		if (want != applied) {
-			if (want == 0 ? dark() : light(want)) {
+		if (want != applied || photo != applied_photo) {
+			if (want == 0 ? dark() : light(want, photo)) {
 				if (applied == 0) {
 					since = now;
 					times++;
 				}
 				if (want == 0) {
-					note("off (Darwin asked for 0)");
+					note("off (asked for 0)");
+				} else if (photo) {
+					note("photo flash ON at %u uA (the battery %d C)", pua, hakios_battery_temperature());
 				} else {
 					note("ON (Darwin asked for %u of 1000; the battery %d C)", wanted, hakios_battery_temperature());
 				}
 				applied = want;
-				shown = want;
+				applied_photo = photo;
+				shown = photo ? 0 : want;
+				photo_shown = photo ? pua : 0;
 			} else {
 				break;
 			}
@@ -638,7 +712,9 @@ serve(void)
 				break;
 			}
 			applied = 0;
+			applied_photo = false;
 			shown = 0;
+			photo_shown = 0;
 			__atomic_store_n(&writing, false, __ATOMIC_SEQ_CST);
 			continue;
 		}
@@ -713,7 +789,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		secs = secs < 1 ? 1 : secs > max_secs ? max_secs : secs;
 		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
 		    secs);
-		if (light(1000)) {
+		if (light(1000, false)) {
 			uint8_t rt = 0, s1 = 0, s2 = 0;
 
 			wait_ms(50);
