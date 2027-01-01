@@ -75,6 +75,14 @@ struct isp {
 	float           wb_to[2];       /* what they are on their way to (red, blue) ... */
 	float           wb_neutral;     /* ... and how much of that is the nearly grey cells' (0 to 1) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           exposure_bias;  /* (EV from the capture stream's ExposureBias; 0 is the automatic target) */
+	bool            ae_locked;      /* (LockAENow: hold the base exposure until UnlockAENow) */
+	double          ae_lock_now;    /* (the exposure product when the lock began) */
+	float           ae_lock_bias0;  /* (ExposureBias EV when the lock began) */
+	float           ae_lock_sent_bias; /* (the bias of the last exposure sent while locked) */
+	bool            ae_lock_prev;   /* (was locked on the previous frame; edge detection) */
+	int32_t         ae_max_gain;    /* (AEMaxGain in the frames' gain units; 0 leaves the sensor's gain_max) */
+	bool            chroma_nr, temporal_nr; /* (the stream's noise-reduction switches) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */

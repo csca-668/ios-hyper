@@ -648,6 +648,12 @@ struct stream {
 	int             format_index;
 	double          min_fps, max_fps;
 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
+	int32_t         exposure_bias_raw; /* (ExposureBias: Q8.8 EV, 256 = 0 EV; see isp_ae) */
+	float           exposure_bias;  /* (EV, clamped to HyperOS AEC_EVConfig's -4..+4) */
+	bool            ae_locked;      /* (LockAENow, until UnlockAENow) */
+	int32_t         ae_max_gain;    /* (AEMaxGain, in the frames' 1/256 gain units; 0: not set) */
+	bool            chroma_nr;      /* (ChromaNoiseReductionEnabled) */
+	bool            temporal_nr;    /* (TemporalNoiseReductionEnabled) */
 	const struct camera *camera;
 	CFStringRef     port;
 	bool            af_now;         /* a focus asked for (AutoFocusNow and the like): a search at the next frame */
@@ -1027,6 +1033,69 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 			say("stream: zoom %.2fx", zoom);
 		}
 		s->zoom = (float)zoom;
+		return 0;
+	}
+	if (key_is(key, "ExposureBias")) {
+		/*
+		 * (2027-01-01) iOS Camera app's exposure slider: the capture graph sets ExposureBias as a
+		 * Q8.8 fixed-point EV (256 = 0 EV, e.g. 512 = +1 EV, 0 = -1 EV); the value was read as 0
+		 * before and every set ignored, which is why manual exposure did nothing.  HyperOS's
+		 * AEC_EVConfig limits its manual EV control to ev_ctrl_min -4 .. ev_ctrl_max +4.
+		 */
+		int32_t raw = 0;
+		float ev;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt32Type, &raw);
+		}
+		ev = ((float)raw - 256.0f) / 256.0f;
+		if (ev < -4.0f) {
+			ev = -4.0f;
+		} else if (ev > 4.0f) {
+			ev = 4.0f;
+		}
+		if (raw != s->exposure_bias_raw) {
+			s->exposure_bias_raw = raw;
+			s->exposure_bias = ev;
+			say("ae: ExposureBias raw %d -> %+.3f EV", raw, ev);
+		}
+		return 0;
+	}
+	if (key_is(key, "AEMaxGain")) {
+		int32_t raw = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			CFNumberGetValue(value, kCFNumberSInt32Type, &raw);
+		}
+		if (raw != s->ae_max_gain) {
+			s->ae_max_gain = raw;
+			say("ae: AEMaxGain %d (the frames' 1/256 gain units)", raw);
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow")) {
+		bool locked = key_is(key, "LockAENow");
+
+		if (s->ae_locked != locked) {
+			s->ae_locked = locked;
+			say("ae: %s", locked ? "AE locked" : "AE unlocked");
+		}
+		return 0;
+	}
+	if (key_is(key, "ChromaNoiseReductionEnabled") || key_is(key, "TemporalNoiseReductionEnabled")) {
+		bool on = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) != 0 : false;
+
+		if (key_is(key, "ChromaNoiseReductionEnabled")) {
+			s->chroma_nr = on;
+		} else {
+			s->temporal_nr = on;
+		}
+		say("ae: %s noise reduction %s", key_is(key, "ChromaNoiseReductionEnabled") ? "chroma" : "temporal",
+		    on ? "on" : "off");
+		return 0;
+	}
+	if (key_is(key, "AEMeteringMode") || key_is(key, "MaxIntegrationTime") || key_is(key, "LimitAERange")) {
+		say_once("stream: set (not used)", key, value);
 		return 0;
 	}
 	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
@@ -3204,6 +3273,11 @@ worker(void *context)
 		isp.zoom = s->camera->front ? s->zoom : fmaxf(1.0f, s->zoom / BACK_BASE_ZOOM);
 #endif
 		isp.turned = f->upside_down;
+		isp.exposure_bias = s->exposure_bias;
+		isp.ae_locked = s->ae_locked;
+		isp.ae_max_gain = s->ae_max_gain;
+		isp.chroma_nr = s->chroma_nr;
+		isp.temporal_nr = s->temporal_nr;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
@@ -3314,9 +3388,10 @@ worker(void *context)
 			work = work_frames = 0;
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
-			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; white balance R %.2f "
-			    "B %.2f, lux index %.0f, about %.0f K", f->sequence, f->exposure_lines * (double)f->line_ns / 1e6,
-			    (double)f->gain / f->gain_unity, isp.digital, st.mean[1], isp.wb[0], isp.wb[2], lux, cct);
+			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; bias %+.2f EV%s; "
+			    "white balance R %.2f B %.2f, lux index %.0f, about %.0f K", f->sequence,
+			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity, isp.digital, st.mean[1],
+			    s->exposure_bias, s->ae_locked ? " (AE locked)" : "", isp.wb[0], isp.wb[2], lux, cct);
 		}
 	}
 	frame_free(buffer);

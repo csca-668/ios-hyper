@@ -236,7 +236,8 @@ bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
 {
 	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
-	double target = 0.11 * WHITE /* (popsicle: 0.15 looked "flooded with sunlight") */, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
+	double bias = isp->exposure_bias;
+	double target, mean = s->mean[1] * isp->digital > 0.5 ? s->mean[1] * isp->digital : 0.5;
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin;
 	/*
@@ -247,7 +248,20 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
 	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
+	uint32_t gain_max = f->gain_max;
 	double digital = 1;
+	bool lock_adjust = false;
+
+	/* (HyperOS AEC_EVConfig: ev_ctrl_min -4 .. ev_ctrl_max +4; iOS sends the bias as Q8.8 EV) */
+	if (bias < -4.0) {
+		bias = -4.0;
+	} else if (bias > 4.0) {
+		bias = 4.0;
+	}
+	target = 0.11 * WHITE * pow(2.0, bias); /* (popsicle: 0.15 looked "flooded with sunlight") */
+	if (isp->ae_max_gain > 0 && (uint32_t)isp->ae_max_gain < gain_max) {
+		gain_max = (uint32_t)isp->ae_max_gain;
+	}
 
 	/*
 	 * The sensor's first frames after it starts (or after a lens switch) are not the scene: on
@@ -302,32 +316,26 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		isp->asked_wait = 0;
 	}
 
-	if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
-		return false;                   /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
-	}
-	isp->asked_wait = 0;
-	/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
-	ratio = target / mean;
-	if (bright * ratio > 0.9 * WHITE && bright > 0) {
-		ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
-	}
-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
-	if (ratio > 0.94 && ratio < 1.06) {
+	if (isp->ae_locked) {
 		/*
-		 * Holding is a decision too.  If no exposure command has gone out yet (for example a
-		 * frame on which AE wants to hold before the warm-up path has claimed the sensor), send
-		 * the held exposure now: the kernel keeps its own AE until userland's first exposure
-		 * command.  Marking the measured exposure as accepted also lets the guard ignore later
-		 * mismatched frames instead of driving AE to maximum gain.
+		 * LockAENow holds the base exposure, but the Camera app's exposure slider (ExposureBias)
+		 * still works while AE is locked: scale the exposure held at lock by the change in bias.
+		 * The base and the last sent bias stay fixed, so rapid slider updates do not compound
+		 * against a frame that has not picked up the previous command yet.
 		 */
-		bool claim = !isp->asked;
-
-		isp->asked_lines = f->exposure_lines;
-		isp->asked_gain = f->gain;
-		isp->asked_frame_lines = f->frame_lines;
-		isp->asked = true;
-		isp->asked_wait = 0;
-		if (claim) {
+		if (!isp->ae_lock_prev) {
+			isp->ae_lock_prev = true;
+			isp->ae_lock_now = now;
+			isp->ae_lock_bias0 = (float)bias;
+			isp->ae_lock_sent_bias = (float)bias;
+		}
+		if (!isp->asked) {
+			isp->asked_lines = f->exposure_lines;
+			isp->asked_gain = f->gain;
+			isp->asked_frame_lines = f->frame_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			isp->ae_lock_sent_bias = (float)bias;
 			memset(c, 0, sizeof(*c));
 			c->command = HAKIOS_CAMERA_EXPOSURE;
 			c->a = f->exposure_lines;
@@ -335,9 +343,54 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 			c->c = f->frame_lines;
 			return true;
 		}
-		return false;
+		if (fabsf((float)bias - isp->ae_lock_sent_bias) < 0.001f) {
+			return false;
+		}
+		lock_adjust = true;
+		want = isp->ae_lock_now * pow(2.0, bias - isp->ae_lock_bias0);
+		isp->ae_lock_sent_bias = (float)bias;
+		isp->asked_wait = 0;
+	} else {
+		isp->ae_lock_prev = false;
 	}
-	want = now * pow(ratio, 0.7);
+	if (!lock_adjust) {
+		if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
+			return false;               /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
+		}
+		isp->asked_wait = 0;
+		/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
+		ratio = target / mean;
+		if (bright * ratio > 0.9 * WHITE && bright > 0) {
+			ratio = 0.9 * WHITE / bright > target / mean * 0.5 ? 0.9 * WHITE / bright : target / mean * 0.5;
+		}
+		ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
+		if (ratio > 0.94 && ratio < 1.06) {
+			/*
+			 * Holding is a decision too.  If no exposure command has gone out yet (for example a
+			 * frame on which AE wants to hold before the warm-up path has claimed the sensor), send
+			 * the held exposure now: the kernel keeps its own AE until userland's first exposure
+			 * command.  Marking the measured exposure as accepted also lets the guard ignore later
+			 * mismatched frames instead of driving AE to maximum gain.
+			 */
+			bool claim = !isp->asked;
+
+			isp->asked_lines = f->exposure_lines;
+			isp->asked_gain = f->gain;
+			isp->asked_frame_lines = f->frame_lines;
+			isp->asked = true;
+			isp->asked_wait = 0;
+			if (claim) {
+				memset(c, 0, sizeof(*c));
+				c->command = HAKIOS_CAMERA_EXPOSURE;
+				c->a = f->exposure_lines;
+				c->b = f->gain;
+				c->c = f->frame_lines;
+				return true;
+			}
+			return false;
+		}
+		want = now * pow(ratio, 0.7);
+	}
 	if (want <= fast) {
 		/*
 		 * (12-03: at least 8, the kernel's own least -- asked fewer, the frames came with 8, never what was asked, and the
@@ -352,11 +405,11 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		 * (held to the sensor's most: a sensor whose most is under 16x -- 15.5x on two of them -- is held there by the
 		 * kernel, and the frames' gain would never again be what was asked: the exposure would stop for good)
 		 */
-		if (gain > f->gain_max) {
+		if (gain > gain_max) {
 			/* (popsicle: the wide's gain is fixed -- the rest is the picture's own, digital) */
-			digital = want / ((double)lines * f->gain_max / f->gain_unity);
+			digital = want / ((double)lines * gain_max / f->gain_unity);
 			digital = digital > 4 ? 4 : digital;
-			gain = f->gain_max;
+			gain = gain_max;
 		}
 	} else {
 		lines = (uint32_t)(want / 16);
@@ -364,10 +417,10 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		frame_lines = lines + f->margin;
 		double g = want / lines;
 
-		if (g > (double)f->gain_max / f->gain_unity) {
-			digital = g / ((double)f->gain_max / f->gain_unity);
+		if (g > (double)gain_max / f->gain_unity) {
+			digital = g / ((double)gain_max / f->gain_unity);
 			digital = digital > 4 ? 4 : digital;
-			g = (double)f->gain_max / f->gain_unity;
+			g = (double)gain_max / f->gain_unity;
 		}
 		gain = (uint32_t)(g * f->gain_unity);
 	}
