@@ -404,6 +404,9 @@ static volatile int32_t ssc_tof_mm = -1;
 #define SSC_TOF_STREAM          92u
 static volatile bool ssc_tof_want, ssc_tof_live;
 static bool ssc_tof_on;
+/* (2027-01-01) hw.sensors.tof_rate: requested ToF sample rate in milli-Hz; a change restarts the stream */
+static int ssc_tof_rate_mhz = 10000;
+static int ssc_tof_rate_on;
 /* the wide camera's AK7323 OIS manager: only while its sensor streams */
 #define SSC_OIS_STREAM          93u
 static volatile bool ssc_ois_want, ssc_ois_live;
@@ -983,6 +986,36 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, tof, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_AN
     "the VL53L1 ToF: mm, range status, sensor status, sequence, float count, then all floats in thousandths: "
     "RangeMilliMeter, RangeStatus, RangeMin, RangeMax, SignalRate, Sigma, AmbientRate, ...");
 
+SYSCTL_INT(_hw_sensors, OID_AUTO, tof_rate, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &ssc_tof_rate_mhz, 0,
+    "the ToF stream's requested sample rate in milli-Hz (default 10000 = 10 Hz); a change restarts the stream");
+
+static int
+ssc_sensors_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[8192];
+	size_t used = 0;
+
+	for (unsigned j = 0; j < ssc_found_count && used + 220 < sizeof(text); j++) {
+		struct ssc_sensor *s = &ssc_found[j];
+		int n = snprintf(text + used, sizeof(text) - used,
+		    "%u %s \"%s\" (%s) hw %lld phys %d avail %d stream %d rates %lld..%lld mHz range %lld..%lld suid "
+		    "%016llx%016llx%s\n", j, s->type, s->name, s->vendor, (long long)s->hw_id, s->physical, s->available,
+		    s->stream_type, (long long)s->rate_min, (long long)s->rate_max, (long long)s->range_min,
+		    (long long)s->range_max, (unsigned long long)s->high, (unsigned long long)s->low,
+		    s->have_attrs ? "" : " (no attrs)");
+
+		if (n < 0 || (size_t)n >= sizeof(text) - used) {
+			break;
+		}
+		used += (size_t)n;
+	}
+	return SYSCTL_OUT(req, text, (unsigned)used + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, ssc_sensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, ssc_sensors_sysctl, "A", "the sensor hub's sensors as enumerated at boot: type, name, vendor and attributes");
+
 static const char *const ssc_count_names[] = { "accel", "gyro", "light", "proximity", "mag", "pressure" };
 
 static void
@@ -1158,7 +1191,8 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		if (m == NULL) {
 			uint64_t now = now_us();
 
-			if ((ssc_tof_live && ssc_tof_want != ssc_tof_on) ||
+			if ((ssc_tof_live && (ssc_tof_want != ssc_tof_on ||
+			    (ssc_tof_want && ssc_tof_rate_mhz != ssc_tof_rate_on))) ||
 			    (ssc_ois_live && ssc_ois_want != ssc_ois_on)) {
 				break;          /* let ssc_tof_service()/ssc_ois_service() switch the stream */
 			}
@@ -1189,9 +1223,12 @@ ssc_tof_service(void)
 	struct ssc_stream *st = &ssc_streams[SSC_TOF_STREAM];
 	uint8_t config[8];
 	struct ssc_pb c = { config, 0, sizeof(config), false };
+	int rate = ssc_tof_rate_mhz;
 
-	if (ssc_tof_want == ssc_tof_on) {
-		return;
+	if (rate < 1000) {
+		rate = 1000;
+	} else if (rate > 200000) {
+		rate = 200000;
 	}
 	for (unsigned j = 0; j < ssc_found_count; j++) {
 		if (strcmp(ssc_found[j].type, "tof") == 0 &&
@@ -1204,24 +1241,19 @@ ssc_tof_service(void)
 		ssc_tof_on = ssc_tof_want;
 		return;
 	}
-	if (ssc_tof_want) {
-		bzero(st, sizeof(*st));
-		st->role = SSC_ROLE_DATA;
-		st->sensor = (unsigned)(sensor - ssc_found);
-		strlcpy(st->type, "tof", sizeof(st->type));
-		ssc_pb_fixed32(&c, 1, 0x41200000u);	/* 10 Hz */
-		ssc_tof_mm = -1;
-		ssc_tof_range_status = 0xff;
-		ssc_tof_event_status = 0xff;
-		if (ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_SENSOR_CONFIG, config, c.n)) {
-			ssc_tof_on = true;
-			ssc_say("ssc: ToF stream on (camera open), 10 Hz\n");
-		} else {
-			st->role = SSC_ROLE_NONE;
-			ssc_say("ssc: ToF stream was not asked for: the request did not go out\n");
+	if (ssc_tof_want == ssc_tof_on) {
+		if (!ssc_tof_on || rate == ssc_tof_rate_on) {
+			return;
 		}
-	} else {
-		ssc_tof_on = false;	/* before pumping, so the pump is not cut short */
+		/* the sample rate changed under a running stream: stop it, then start it again below */
+		ssc_tof_on = false;
+		(void)ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_DISABLE, NULL, 0);
+		ssc_pump(100, NULL);
+		ssc_close(SSC_TOF_STREAM);
+		st->role = SSC_ROLE_NONE;
+		ssc_say("ssc: ToF stream rate %d mHz: restarting\n", rate);
+	} else if (!ssc_tof_want) {
+		ssc_tof_on = false;
 		(void)ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_DISABLE, NULL, 0);
 		ssc_pump(100, NULL);
 		ssc_close(SSC_TOF_STREAM);
@@ -1230,6 +1262,29 @@ ssc_tof_service(void)
 		ssc_tof_range_status = 0xff;
 		ssc_tof_event_status = 0xff;
 		ssc_say("ssc: ToF stream off (camera closed)\n");
+		return;
+	}
+	bzero(st, sizeof(*st));
+	st->role = SSC_ROLE_DATA;
+	st->sensor = (unsigned)(sensor - ssc_found);
+	strlcpy(st->type, "tof", sizeof(st->type));
+	{
+		float hz = (float)rate / 1000.0f;
+		uint32_t bits;
+
+		memcpy(&bits, &hz, sizeof(bits));
+		ssc_pb_fixed32(&c, 1, bits);            /* sample rate, Hz */
+	}
+	ssc_tof_mm = -1;
+	ssc_tof_range_status = 0xff;
+	ssc_tof_event_status = 0xff;
+	if (ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_SENSOR_CONFIG, config, c.n)) {
+		ssc_tof_on = true;
+		ssc_tof_rate_on = rate;
+		ssc_say("ssc: ToF stream on (camera open), %d mHz\n", rate);
+	} else {
+		st->role = SSC_ROLE_NONE;
+		ssc_say("ssc: ToF stream was not asked for: the request did not go out\n");
 	}
 }
 
