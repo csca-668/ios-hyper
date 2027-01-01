@@ -400,6 +400,10 @@ static int64_t ssc_tof_raw[16];
 static unsigned ssc_tof_count;
 static uint32_t ssc_tof_event_status = 0xff, ssc_tof_range_status = 0xff, ssc_tof_events;
 static volatile int32_t ssc_tof_mm = -1;
+/* the camera's VL53L1 ToF: only while /dev/hakios-camera is open, serviced by the SSC thread */
+#define SSC_TOF_STREAM          92u
+static volatile bool ssc_tof_want, ssc_tof_live;
+static bool ssc_tof_on;
 static uint32_t ssc_counts[8];                  /* samples of: accel gyro light prox mag pressure */
 static LCK_SPIN_DECLARE(ssc_shown_lock, &adsp_lock_group);
 
@@ -1126,6 +1130,9 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		if (m == NULL) {
 			uint64_t now = now_us();
 
+			if (ssc_tof_live && ssc_tof_want != ssc_tof_on) {
+				break;          /* let ssc_tof_service() switch the ToF stream */
+			}
 			/* (12-30) until something comes; it looked every 2 ms before. A word's writer wakes it too (ssc_read_now()) */
 			assert_wait_timeout((event_t)&ssc_queued, THREAD_UNINT, now < end ? (uint32_t)MIN(end - now, 500000) + 1 : 1,
 			    NSEC_PER_USEC);
@@ -1138,6 +1145,72 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		}
 		ssc_handle(m);
 		kfree_data(m, sizeof(*m) + m->length);
+	}
+}
+
+/*
+ * The VL53L1 ToF runs only while the camera device is open.  The camera
+ * driver sets ssc_tof_want from /dev/hakios-camera open/close; the SSC
+ * thread does the QMI stream switch here, so all QMI traffic stays on it.
+ */
+static void
+ssc_tof_service(void)
+{
+	struct ssc_sensor *sensor = NULL;
+	struct ssc_stream *st = &ssc_streams[SSC_TOF_STREAM];
+	uint8_t config[8];
+	struct ssc_pb c = { config, 0, sizeof(config), false };
+
+	if (ssc_tof_want == ssc_tof_on) {
+		return;
+	}
+	for (unsigned j = 0; j < ssc_found_count; j++) {
+		if (strcmp(ssc_found[j].type, "tof") == 0 &&
+		    (!ssc_found[j].have_attrs || ssc_found[j].available)) {
+			sensor = &ssc_found[j];
+			break;
+		}
+	}
+	if (sensor == NULL) {
+		ssc_tof_on = ssc_tof_want;
+		return;
+	}
+	if (ssc_tof_want) {
+		bzero(st, sizeof(*st));
+		st->role = SSC_ROLE_DATA;
+		st->sensor = (unsigned)(sensor - ssc_found);
+		strlcpy(st->type, "tof", sizeof(st->type));
+		ssc_pb_fixed32(&c, 1, 0x41200000u);	/* 10 Hz */
+		ssc_tof_mm = -1;
+		ssc_tof_range_status = 0xff;
+		ssc_tof_event_status = 0xff;
+		if (ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_SENSOR_CONFIG, config, c.n)) {
+			ssc_tof_on = true;
+			ssc_say("ssc: ToF stream on (camera open), 10 Hz\n");
+		} else {
+			st->role = SSC_ROLE_NONE;
+			ssc_say("ssc: ToF stream was not asked for: the request did not go out\n");
+		}
+	} else {
+		ssc_tof_on = false;	/* before pumping, so the pump is not cut short */
+		(void)ssc_request(SSC_TOF_STREAM, sensor->low, sensor->high, SSC_MSG_DISABLE, NULL, 0);
+		ssc_pump(100, NULL);
+		ssc_close(SSC_TOF_STREAM);
+		st->role = SSC_ROLE_NONE;
+		ssc_tof_mm = -1;
+		ssc_tof_range_status = 0xff;
+		ssc_tof_event_status = 0xff;
+		ssc_say("ssc: ToF stream off (camera closed)\n");
+	}
+}
+
+/* Called by camera_sm8850.c on /dev/hakios-camera open (true) and close (false). */
+void
+hakios_ssc_tof(bool on)
+{
+	ssc_tof_want = on;
+	if (ssc_tof_live) {
+		thread_wakeup((event_t)&ssc_queued);
 	}
 }
 
@@ -1236,6 +1309,7 @@ ssc_serve(uint32_t ms, uint32_t mag_rate)
 	uint64_t end = now_us() + (uint64_t)ms * 1000, now;
 
 	while ((now = now_us()) < end) {
+		ssc_tof_service();
 		ssc_pump((uint32_t)MIN((end - now) / 1000 + 1, 2500), ssc_demand != 0 ? &ssc_field_asked : NULL);
 		if (ssc_demand == 0) {
 			continue;
@@ -1257,15 +1331,10 @@ ssc_stream_test(void)
 	} wanted[] = {
 		{ "accel", 0x41200000u /* 10.0 */ }, { "gyro", 0x41200000u }, { "mag", 0x41200000u },
 		{ "pressure", 0x40a00000u /* 5.0 */ }, { "ambient_light", 0x40a00000u }, { "proximity", 0x40a00000u },
-		{ "tof", 0x41200000u /* 10.0 */ },
 		{ "tilt_to_wake", 0 }, { "tilt", 0 }, { "mag_cal", 0 },
 	}, service[] = {        /* ssc=3: what iOS is given -- motion at 50 a second, the compass at 25 */
 		{ "accel", 0x42480000u /* 50.0 */ }, { "gyro", 0x42480000u }, { "mag", 0x41c80000u /* 25.0 */ },
 		{ "pressure", 0x40a00000u }, { "ambient_light", 0x40a00000u }, { "proximity", 0x40a00000u },
-		/* (12-30) the rear camera's VL53L1 ToF at 10 Hz.  A 2 Hz stream was tried for a low-reflectance
-		 * 2.8 m door (the slower rate leaves room for a longer timing budget, if the driver scales it);
-		 * the door still had no return, so 10 Hz is kept for a fresh distance when a focus starts. */
-		{ "tof", 0x41200000u /* 10.0 */ },
 		/* raise to wake: the hub's own detector (sns_tilt_to_wake.json), else its plain tilt detector */
 		{ "tilt_to_wake", 0 }, { "tilt", 0 },
 		/* the compass's calibration (Xiaomi/AKM "Calibrated Mag"): what its events say is still being learnt (12-02) */
@@ -1309,6 +1378,7 @@ ssc_stream_test(void)
 		}
 	}
 	if (ssc_level >= 3) {
+		ssc_tof_live = true;
 		/* ssc=3: the streams stay on for good; the kept lines said again with ssc_again=N, and a summary every 5 min */
 		ssc_say("ssc: %u streams on for iOS (ssc=3)\n", count);
 		/* boot-arg ssc_demand=1: the compass runs only while something reads it (0, the default: always) */

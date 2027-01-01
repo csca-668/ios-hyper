@@ -3475,16 +3475,10 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	pthread_mutex_unlock(&run_lock);
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
 	/*
-	 * (2026-12-30) Start the back camera's frames as soon as the device is made, rather than at
-	 * RequestStreams some 400 ms later: the sensor's cold first frame (~0.7 s) then runs in
-	 * parallel with the capture graph's setup, and exposure, white balance and focus have
-	 * frames to settle on before the graph's first picture. RequestStreams sees the worker
-	 * already running and returns; a request for the front stream stops this one first (the
-	 * other-stream path in stream_begin()). The worker's single device stays open until the
-	 * stream is stopped, so device finalization still closes it.
+	 * Do not start the back camera here.  It used to start with the device, so a front-camera
+	 * request paid for the back sensor's cold start first.  The capture graph asks for the
+	 * stream it wants; device_request_streams() starts that one (and only that one).
 	 */
-	say("stream: the back camera's frames start with the device");
-	(void)stream_begin(stream[0], false);
 	CFRelease(stream[0]);
 	CFRelease(stream[1]);
 	*out = device;

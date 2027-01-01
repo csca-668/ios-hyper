@@ -67,6 +67,7 @@ extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the DSPs' drivers */
 extern int proc_selfpid(void);
+extern void hakios_ssc_tof(bool on);
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
@@ -651,25 +652,10 @@ rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 }
 
 /*
- * The camera's PMIC7 (PMH0101) LDOs do not use the PMIC5 LDO mode 7: their
- * device-tree nodes list modes 2/3 (L16B_E0 lists 2/4), so the high-power
- * values are 3 and 4.  The PM8010 rails keep mode 7.
+ * Every camera LDO's high-power mode on the chip is 7.  The 3 and 4 in
+ * the device tree (qcom-rpmh-regulator.c) are Linux's regulator framework
+ * mode numbers (retention and low power), not chip register values.
  */
-static uint32_t
-ldo_hpm_mode(const char *name)
-{
-	if (strcmp(name, "L16B_E0") == 0) {
-		return 4;
-	}
-	if (strcmp(name, "L14B_E0") == 0 || strcmp(name, "L18B_E0") == 0 ||
-	    strcmp(name, "L1D_E0") == 0 || strcmp(name, "L1F_E0") == 0 ||
-	    strcmp(name, "L2B_E0") == 0 || strcmp(name, "L3D_E0") == 0 ||
-	    strcmp(name, "L3I_E0") == 0) {
-		return 3;
-	}
-	return VRM_MODE_LDO_HPM;
-}
-
 /* a regulator on (voltage, high-power mode for an LDO, enable) or off */
 static bool
 supply(const struct supply *s, bool on)
@@ -697,7 +683,7 @@ supply(const struct supply *s, bool on)
 		}
 		if (s->ldo) {
 			addr[n] = a + VRM_MODE;
-			data[n++] = ldo_hpm_mode(s->name);
+			data[n++] = VRM_MODE_LDO_HPM;
 		}
 	}
 	addr[n] = a + VRM_ENABLE;
@@ -2435,6 +2421,7 @@ cam_dev_open(__unused dev_t dev, __unused int flags, __unused int type, __unused
 		say("ios: /dev/hakios-camera opened: the stream starts\n");
 	}
 	lck_mtx_unlock(cam_mtx);
+	hakios_ssc_tof(true);
 	return 0;
 }
 
@@ -2450,6 +2437,7 @@ cam_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 	wakeup(&cam_want);
 	wakeup(&ready_seq);
 	lck_mtx_unlock(cam_mtx);
+	hakios_ssc_tof(false);
 	say("ios: /dev/hakios-camera closed: the stream stops\n");
 	return 0;
 }
@@ -2686,16 +2674,10 @@ cam_dev_make(void)
 SYSCTL_DECL(_hw_sensors);
 
 /*
- * Diagnostic knobs: the normal values are the addresses the live phone's buses
- * answer on.  They allow an address to be changed at run time without another flash.
+ * The PD9302AB addresses are fixed constants.  They are not writable at
+ * run time: a lens command must never be diverted to another chip on the
+ * bus (for example an EEPROM at the same address).
  */
-static int pd9302ab_front_addr = PD9302AB_FRONT_ADDR;
-static int pd9302ab_ultra_addr = PD9302AB_ULTRA_ADDR;
-
-SYSCTL_INT(_hw_sensors, OID_AUTO, pd9302_front_addr, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    &pd9302ab_front_addr, 0, "diagnostic: front PD9302AB 7-bit I2C address (default 0x0c)");
-SYSCTL_INT(_hw_sensors, OID_AUTO, pd9302_ultra_addr, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-    &pd9302ab_ultra_addr, 0, "diagnostic: ultra-wide PD9302AB 7-bit I2C address (default 0x0c)");
 
 static struct {
 	bool            ok;
@@ -2714,11 +2696,6 @@ lens_address(void)
 		return 0;
 	}
 	if (cur == &links[0] || cur == &links[1]) {
-		int a = cur == &links[0] ? pd9302ab_front_addr : pd9302ab_ultra_addr;
-
-		if (a >= 0x08 && a <= 0x77) {
-			return (uint8_t)a;
-		}
 		return cur == &links[0] ? PD9302AB_FRONT_ADDR : PD9302AB_ULTRA_ADDR;
 	}
 	if (cur == &links[2]) {
