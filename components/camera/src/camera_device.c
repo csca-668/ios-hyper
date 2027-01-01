@@ -46,6 +46,7 @@
 #include <mach/mach_time.h>
 #include <math.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2537,6 +2538,8 @@ struct af {
 	uint32_t        tof_cand_mm;    /* a different range being confirmed */
 	unsigned        tof_changed;    /* frames it has held */
 	unsigned        tof_sensor;     /* the sensor tof_ref_mm belongs to */
+	unsigned        watch_skip;     /* frames skipped between AF_WATCH measurements */
+	unsigned        tof_watch_skip; /* AF_WATCH measurements skipped between ToF readings */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
 	uint64_t        moved_at;       /* when the last focus command was written */
@@ -2863,6 +2866,20 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_go(device, af, af->target);          /* (the next step of a longer way) */
 		return;
 	}
+	/*
+	 * Watching for a scene change does not need a measurement every processed frame: at 60 fps the
+	 * contrast watch runs every other frame (30 Hz), and the ToF watch only every other watch frame
+	 * (about 15 Hz, close to the ToF stream's own 10 Hz).  Three confirmations still take about 0.2-0.3 s.
+	 */
+	if (af->state == AF_WATCH) {
+		if (af->watch_skip > 0) {
+			af->watch_skip--;
+			return;
+		}
+		af->watch_skip = 1;
+	} else {
+		af->watch_skip = 0;
+	}
 	sharpness = frame_is_nv12(f) ? nv12_sharpness(f, raw, window[0], window[1], window[2], window[3], &level) :
 	    isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
 	af->sum_sharpness += sharpness;
@@ -2885,9 +2902,12 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		 * Three processed frames and a range within 10 % (at least 50 mm) of the first confirm a change;
 		 * a tap-locked lens is not moved.
 		 */
-		if (!locked && f->sensor != SENSOR_FRONT && !af->skip_tof) {
+		if (af->tof_watch_skip > 0) {
+			af->tof_watch_skip--;
+		} else if (!locked && f->sensor != SENSOR_FRONT && !af->skip_tof) {
 			uint32_t tmm;
 
+			af->tof_watch_skip = 1;
 			if (af->tof_sensor != f->sensor) {
 				af->tof_sensor = f->sensor;
 				af->tof_ref_valid = false;
@@ -3466,11 +3486,21 @@ worker(void *context)
 	unsigned reopens = 0;   /* (12-03) the device closed and opened again after a fault of the kernel's (see reopen_after_fault) */
 	float lux = -1, cct = -1;
 	uint64_t taken = 0, work = 0, work_frames = 0;
+	uint64_t last_frame_time = 0, frame_interval_sum = 0;
+	unsigned frame_interval_count = 0;
+	uint64_t head_read_ticks = 0, data_read_ticks = 0;
+	unsigned head_read_count = 0, data_read_count = 0;
 	struct af af = { .wait_override = 0 };
 	struct focus_cmdid_echo cmd_echo = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
 
 	pthread_setname_np("hakios-camera");
+	/*
+	 * The frame read is a 12 MB copy on this CPU, and the HAL's per-frame work runs on this thread.
+	 * At the default QoS it took 29-30 ms a frame on the wide sensor's 60 fps mode (33-34 fps out);
+	 * keep the camera worker at the UI's QoS so it runs on the performance cores.
+	 */
+	(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	if (device < 0) {
 		if (errno == EIO) {
 			__atomic_store_n(&kernel_fault, true, __ATOMIC_RELEASE);
@@ -3531,7 +3561,11 @@ worker(void *context)
 #endif
 
 		if (buffer == NULL) {
+			uint64_t read_began = mach_absolute_time();
+
 			n = read(device, &head, sizeof(head));
+			head_read_ticks += mach_absolute_time() - read_began;
+			head_read_count++;
 			if (n != (ssize_t)sizeof(head)) {
 				failures += n < 0 && errno == EAGAIN ? 0 : 1;
 				if (n < 0 && errno == EIO) {
@@ -3589,7 +3623,13 @@ worker(void *context)
 			    "RAW10", s->camera->name);
 			continue;
 		}
-		n = read(device, buffer, bytes);
+		{
+			uint64_t read_began = mach_absolute_time();
+
+			n = read(device, buffer, bytes);
+			data_read_ticks += mach_absolute_time() - read_began;
+			data_read_count++;
+		}
 
 		const struct hakios_camera_frame *f = (const void *)buffer;
 
@@ -3709,6 +3749,9 @@ worker(void *context)
 			memset(&af, 0, sizeof(af));
 			af.wait_override = 0;
 			af_read_tune(&af);
+			last_frame_time = 0;
+			frame_interval_sum = 0;
+			frame_interval_count = 0;
 		}
 		/*
 		 * The tuning is loaded before measuring now.  Otherwise the first frame's AWB used the
@@ -3813,6 +3856,11 @@ worker(void *context)
 			s->alt_ultra_settled = true;
 		}
 		taken++;
+		if (last_frame_time != 0 && f->time > last_frame_time) {
+			frame_interval_sum += f->time - last_frame_time;
+			frame_interval_count++;
+		}
+		last_frame_time = f->time;
 
 		const bool af_searching = af.state == AF_TOF_MOVE || af.state == AF_CLIMB || af.state == AF_SWEEP ||
 		    af.state == AF_FINE_SEARCH || af.state == AF_SETTLE;
@@ -3889,14 +3937,28 @@ worker(void *context)
 			if (tb.denom == 0) {
 				mach_timebase_info(&tb);
 			}
-			say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f%s on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
-			    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame", s->camera->name, f->sequence,
-			    taken, isp.wb[0], isp.wb[2], s->awb_locked ? " (AWB locked)" : "", isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
-			    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
-			    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
-			    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
-			    (double)(work / work_frames) * tb.numer / tb.denom / 1e6);
+			{
+				uint64_t avg_ticks = frame_interval_count ? frame_interval_sum / frame_interval_count : 0;
+				double between_frame_ms = (double)avg_ticks * tb.numer / tb.denom / 1e6;
+				double sensor_fps = f->frame_lines && f->line_ns ? 1e9 / ((double)f->frame_lines * f->line_ns) : 0;
+				double head_read_ms = (double)head_read_ticks / (head_read_count ? head_read_count : 1) * tb.numer / tb.denom / 1e6;
+				double data_read_ms = (double)data_read_ticks / (data_read_count ? data_read_count : 1) * tb.numer / tb.denom / 1e6;
+
+				say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f%s on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
+				    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame; sensor %.1f fps (%u lines x %u ns), "
+				    "%.2f ms between frames; read %.1f ms head (%u), %.1f ms data (%u)", s->camera->name, f->sequence, taken, isp.wb[0], isp.wb[2],
+				    s->awb_locked ? " (AWB locked)" : "", isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
+				    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
+				    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
+				    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
+				    (double)(work / work_frames) * tb.numer / tb.denom / 1e6, sensor_fps, f->frame_lines, f->line_ns, between_frame_ms,
+				    head_read_ms, head_read_count, data_read_ms, data_read_count);
+			}
 			work = work_frames = 0;
+			frame_interval_sum = 0;
+			frame_interval_count = 0;
+			head_read_ticks = data_read_ticks = 0;
+			head_read_count = data_read_count = 0;
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; bias %+.2f EV%s; "
