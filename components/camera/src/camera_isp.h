@@ -71,6 +71,7 @@ struct isp_tuning {
 
 struct isp {
 	float           wb[3];          /* the white balance's gains, green 1 */
+	bool            wb_locked;      /* (LockAWBNow: freeze the gains until UnlockAWBNow) */
 	bool            wb_started;     /* they have been a picture's: from then on a little of the way at a time */
 	uint64_t        wb_sequence;    /* the frame they were last changed with */
 	float           wb_to[2];       /* what they are on their way to (red, blue) ... */

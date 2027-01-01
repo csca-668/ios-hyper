@@ -658,6 +658,9 @@ struct stream {
 	int32_t         exposure_bias_raw; /* (ExposureBias: Q8.8 EV, 256 = 0 EV; see isp_ae) */
 	float           exposure_bias;  /* (EV, clamped to HyperOS AEC_EVConfig's -4..+4) */
 	bool            ae_locked;      /* (LockAENow, until UnlockAENow) */
+	bool            awb_locked;     /* (LockAWBNow, until UnlockAWBNow) */
+	bool            awb_locked_by_video; /* (AWB lock applied automatically for a video clip) */
+	bool            video_recording; /* (VideoRecordingInProgress) */
 	int32_t         ae_max_gain;    /* (AEMaxGain, in the frames' 1/256 gain units; 0: not set) */
 	bool            chroma_nr;      /* (ChromaNoiseReductionEnabled) */
 	bool            temporal_nr;    /* (TemporalNoiseReductionEnabled) */
@@ -1019,6 +1022,25 @@ focus_lock_timeout(CFTypeRef value)
 	return (unsigned)ms;
 }
 
+/*
+ * (2027-01-01) Camera.app's Settings > Camera > Record Video > Lock White Balance preference.  Camera.app does
+ * not send LockAWBNow to this custom FigCaptureSource, so the stream reads the preference when recording starts
+ * and freezes the ISP's white balance gains itself (VideoRecordingInProgress).  Explicit LockAWBNow/UnlockAWBNow
+ * still works independently for other clients.
+ */
+static bool
+camera_app_locks_wb_for_video(void)
+{
+	CFPropertyListRef v = CFPreferencesCopyValue(CFSTR("CAMUserPreferenceLockWhiteBalanceDuringVideoRecording"),
+	    CFSTR("com.apple.camera"), CFSTR("mobile"), kCFPreferencesAnyHost);
+	bool on = v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
+
+	if (v != NULL) {
+		CFRelease(v);
+	}
+	return on;
+}
+
 static OSStatus
 stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 {
@@ -1101,6 +1123,43 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (s->ae_locked != locked) {
 			s->ae_locked = locked;
 			say("ae: %s", locked ? "AE locked" : "AE unlocked");
+		}
+		return 0;
+	}
+	if (key_is(key, "LockAWBNow") || key_is(key, "UnlockAWBNow")) {
+		bool locked = key_is(key, "LockAWBNow");
+
+		if (s->awb_locked != locked) {
+			s->awb_locked = locked;
+			if (locked) {
+				s->awb_locked_by_video = false;
+			}
+			say("awb: %s", locked ? "AWB locked" : "AWB unlocked");
+		}
+		return 0;
+	}
+	if (key_is(key, "VideoRecordingInProgress")) {
+		bool on = value != NULL && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) != 0 : false;
+
+		if (s->video_recording != on) {
+			s->video_recording = on;
+			if (on) {
+				bool want = camera_app_locks_wb_for_video();
+
+				say("stream: video recording started (Lock White Balance preference %s)", want ? "on" : "off");
+				if (want && !s->awb_locked) {
+					s->awb_locked = true;
+					s->awb_locked_by_video = true;
+					say("awb: AWB locked for video recording");
+				}
+			} else {
+				say("stream: video recording stopped");
+				if (s->awb_locked_by_video) {
+					s->awb_locked = false;
+					s->awb_locked_by_video = false;
+					say("awb: AWB unlocked after video recording");
+				}
+			}
 		}
 		return 0;
 	}
@@ -1937,9 +1996,9 @@ frame_metadata(const struct isp *isp, const struct hakios_camera_frame *f, const
 	md_put(m, MD_SNR, number_f(40 - 10 * log10(total < 1 ? 1 : total)));
 	md_put(m, MD_FOCUSING, number_i(0));
 	md_put(m, MD_AE_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AE_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AE_LOCKED, isp->ae_locked ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
 	md_put(m, MD_AWB_STABLE, CFRetain(kCFBooleanTrue));
-	md_put(m, MD_AWB_LOCKED, CFRetain(kCFBooleanFalse));
+	md_put(m, MD_AWB_LOCKED, isp->wb_locked ? CFRetain(kCFBooleanTrue) : CFRetain(kCFBooleanFalse));
 	/*
 	 * Focus state as CMCapture consumes it: 2 while the lens searches or settles,
 	 * 4 while parked.  AFStable is a CFBoolean; FocusNowCommandID must be echoed
@@ -3414,6 +3473,11 @@ worker(void *context)
 		__atomic_store_n(&s->worker_done, true, __ATOMIC_RELEASE);
 		return NULL;
 	}
+	s->video_recording = false;
+	if (s->awb_locked_by_video) {
+		s->awb_locked = false;
+		s->awb_locked_by_video = false;
+	}
 	isp_init(&isp);
 #ifdef HAKIOS_IOS27
 	/*
@@ -3622,6 +3686,12 @@ worker(void *context)
 			isp.wb_sequence = 0;
 			isp.wb_to[0] = isp.wb_to[1] = 0;
 			isp.wb_neutral = 0;
+			if (s->awb_locked) {
+				s->awb_locked = false;
+				say("awb: unlocked for a sensor change");
+			}
+			s->awb_locked_by_video = false;
+			isp.wb_locked = false;
 			isp.digital = 1;
 			isp.asked = false;
 			isp.asked_wait = 0;
@@ -3642,9 +3712,12 @@ worker(void *context)
 		if (!nv12 && isp.tuning != NULL) {
 			isp_tune(&isp, lux, cct < 0 ? 5000.0f : cct);
 		}
+		isp.wb_locked = s->awb_locked;
 		if (nv12) {
 			nv12_measure(f, raw, &st);
-			nv12_awb(f, raw);
+			if (!s->awb_locked) {
+				nv12_awb(f, raw);
+			}
 		} else {
 			isp_measure(&isp, f, raw, &st);
 			isp_awb(&isp, f, &st);
@@ -3798,9 +3871,9 @@ worker(void *context)
 			if (tb.denom == 0) {
 				mach_timebase_info(&tb);
 			}
-			say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
+			say("awb: the %s's frame %llu (%llu taken): gains R %.2f B %.2f%s on their way to %.2f %.2f (grey world %.2f %.2f of %u %%, nearly "
 			    "grey %.2f %.2f of %u %%, weight %.2f); levels %.0f %.0f %.0f; %.0f ms of work a frame", s->camera->name, f->sequence,
-			    taken, isp.wb[0], isp.wb[2], isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
+			    taken, isp.wb[0], isp.wb[2], s->awb_locked ? " (AWB locked)" : "", isp.wb_to[0], isp.wb_to[1], st.grey[0] > 0 ? 1 / st.grey[0] : 0,
 			    st.grey[1] > 0 ? 1 / st.grey[1] : 0, st.cells ? (unsigned)(st.grey_cells * 100ull / st.cells) : 0,
 			    st.neutral[0] > 0 ? 1 / st.neutral[0] : 0, st.neutral[1] > 0 ? 1 / st.neutral[1] : 0,
 			    st.cells ? (unsigned)(st.neutral_cells * 100ull / st.cells) : 0, isp.wb_neutral, st.mean[0], st.mean[1], st.mean[2],
@@ -3809,9 +3882,10 @@ worker(void *context)
 		}
 		if (s->frames == 1 || s->frames % 300 == 0) {
 			say("frame %llu: exposure %.1f ms, gain %.1fx, digital %.2fx, green %.0f above black; bias %+.2f EV%s; "
-			    "white balance R %.2f B %.2f, lux index %.0f, about %.0f K", f->sequence,
+			    "white balance R %.2f B %.2f%s, lux index %.0f, about %.0f K", f->sequence,
 			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity, isp.digital, st.mean[1],
-			    s->exposure_bias, s->ae_locked ? " (AE locked)" : "", isp.wb[0], isp.wb[2], lux, cct);
+			    s->exposure_bias, s->ae_locked ? " (AE locked)" : "", isp.wb[0], isp.wb[2],
+			    s->awb_locked ? " (AWB locked)" : "", lux, cct);
 		}
 	}
 	frame_free(buffer);

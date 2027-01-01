@@ -517,6 +517,9 @@ keep_tint(const struct hakios_camera_frame *f, float *r, float *b, bool start)
 void
 isp_awb(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s)
 {
+	if (isp->wb_locked) {
+		return;
+	}
 	/*
 	 * The nearly grey cells, when there are enough of them; else every cell neither near
 	 * white nor near black, when there are enough of those (1 in 16); else every cell's light.
