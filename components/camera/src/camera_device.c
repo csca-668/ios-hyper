@@ -122,6 +122,7 @@ hakios_camera_say(const char *format, ...)
 #define say hakios_camera_say
 #define SENSOR_TELE     4       /* (the kernel's sensor number of the telephoto: camera_sm8850.c links[3].ios) */
 #define SENSOR_FRONT    2       /* (the kernel's sensor number of the front camera: camera_sm8850.c DARWIN_FRONT) */
+#define SENSOR_WIDE     1       /* (the kernel's sensor number of the wide camera: camera_sm8850.c links[2].ios) */
 
 /* ---- CoreMedia's derived objects, as Darwin 16.5 lays them out ---------------------------------------- */
 
@@ -1967,38 +1968,169 @@ colour_temperature(const struct isp *isp)
 /*
  * Focus, where the camera has a lens motor (the frames' focus is a position, not HAKIOS_CAMERA_NO_FOCUS:
  * all four lenses now): by contrast, as there is nothing else to go by -- the sensor's phase-detection
- * pixels are not read. A search climbs from where the lens is: a step of AF_STEP one way, on that way
- * while the middle of the picture gets sharper, back the other way if the first step was not, until
- * two steps in a row are less sharp than the sharpest (or the travel, AF_NEAR to AF_FAR, ends); then
- * around the sharpest in steps of AF_FINE, and there it stays. Each place is measured two frames after
- * the lens was told to go there (it settles in less than one). The lens is only ever moved a step at a
- * time: thrown across its travel it knocked, audibly, against its stop at 0. In focus, it stays until
- * the middle has been a good deal less sharp or quite differently lit for a second, and then until
- * the picture has kept still for a third of one: no searching while the phone is being moved.
+ * pixels are not read. A search climbs from where the lens is: one coarse step (the lens's HyperOS
+ * step_size_table_large, selected by its step_index_table) one way, on that way while the middle of
+ * the picture gets sharper, back the other way if the first step was not, until two steps in a row are
+ * less sharp than the sharpest (or the travel, AF_NEAR to AF_FAR, ends); then around the sharpest in
+ * steps of the lens's HyperOS step_size_table_small for number_of_fine_search_step steps each side, a
+ * final pass in steps of that times fine_search_step_ratio over refine_center_range_gap each side,
+ * and there it stays. Each place is measured two frames after the lens was told to go there (it
+ * settles in less than one). The lens is only ever moved a step at a time: thrown across its travel it
+ * knocked, audibly, against its stop at 0. In focus, it stays until the middle has been a good deal
+ * less sharp or quite differently lit for a second, and then until the picture has kept still for a
+ * third of one: no searching while the phone is being moved.
  * A focus asked for (a tap: AutoFocusNow, on the window AFWindowParams gave) sweeps instead: the
- * lens is walked to the nearer end of its travel, then measured towards the other in steps of
- * AF_STEP until it is past the sharpest (two steps in a row well under it), then around the sharpest
- * -- it finds what was tapped however far out of focus it was, where the climb gave up on the flat
- * of the curve.
+ * lens is walked to the nearer end of its travel, then measured towards the other in the lens's coarse
+ * steps until it is past the sharpest (two steps in a row well under it), then around the sharpest --
+ * it finds what was tapped however far out of focus it was, where the climb gave up on the flat of the
+ * curve.
  */
 enum { AF_WATCH, AF_STEADY, AF_TOF_MOVE, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_SETTLE };
 #define AF_NEAR         16              /* (off the stop at 0) */
 #define AF_FAR          768             /* (its module file's actuator region goes to 700; near 1023 the PM8008i's LDO5 said over-current) */
-#define AF_STEP         48
-#define AF_FINE         12
 /* (12-30) ToF pre-position: below 100 mm is a desk/finger, not a telephoto subject; the exact GN8
  * ends come from its EEPROM (hw.sensors.tele_cal).  Within half a coarse step the image climb is used
  * straight away (no extra pre-move). */
 #define TOF_MIN_MM      100
 #define TOF_POS_DEADBAND 24
-/* (12-30) the telephoto's image fine scan after ToF pre-position: the distance prior is strong,
- * so the lens may refine within this many positions of the prediction.  On a flat wall the
- * image contrast is noise; without this limit a full coarse climb carried 1 m from 222 to 310. */
-#define AF_TOF_LOCAL     40
-/* (2027-01-01) wide/ultra: the ToF position is refined locally by +-48 (4 steps of AF_FINE) */
-#define AF_TOF_LOCAL_WIDE 48
-/* already within TOF_POS_DEADBAND: the image may only fine-tune +-12 around the current position */
-#define AF_TOF_NEAR      12
+
+/*
+ * (2027-01-01) The HyperOS AF search tuning of every lens, from the phone's own
+ * /odm/etc/camera/mi_tuning/popsicle_ofilm_<module>_i.bin (the MI_TUNING_AF
+ * protobuf schema is embedded in libstats.afalgo.so):
+ *
+ *   AfArbiter.searching_cfg: step_index_table, step_size_table_large,
+ *       step_size_table_small, number_of_fine_search_step,
+ *       fine_search_step_ratio, refine_center_range_gap
+ *   AfMiafCore.focus_distance_cfg: MaxStep, HyperIdx
+ *
+ * HyperOS counts lens positions in "steps" from 0 at the near end to MaxStep at
+ * the far end.  Our positions run the other way, 0 (far) .. AF_FAR (near) over
+ * the module's EEPROM DAC range, so a HyperOS step s becomes s * AF_FAR /
+ * MaxStep positions (rounded) and a HyperOS table threshold p applies at our
+ * position AF_FAR * (MaxStep - p) / MaxStep.  HyperOS's CAF/PDAF search uses
+ * large/medium/small step tables and then a fine search of
+ * number_of_fine_search_step steps at fine_search_step_ratio of the current
+ * step.  This contrast search has one coarse and two finer stages, so the
+ * tables map as: coarse = step_size_table_large selected by step_index_table,
+ * fine = step_size_table_small, final = fine * fine_search_step_ratio.  The
+ * fine pass sweeps number_of_fine_search_step fine steps each side; the final
+ * pass sweeps refine_center_range_gap (HyperOS steps) each side.  The front
+ * and ultra-wide actuators have only about 160-170 DAC counts over our 768
+ * positions, so one DAC count is 5 positions there: their final step is kept
+ * at >= 5 positions or a move would not always change the actuator.
+ *
+ * The other HyperOS fields (medium/target step tables, hyper_same_gap_threshold,
+ * pd_std_table, the far/near ToF thresholds and the PDAF/depth switches) drive
+ * PDAF or grouped-target logic this contrast search does not have; they are
+ * not applied here.
+ */
+struct af_lens_tune {
+	uint16_t        max_step;
+	uint16_t        step_index[4];
+	uint8_t         step_large[4];
+	uint8_t         step_small[4];
+	uint8_t         fine_steps;
+	uint8_t         fine_ratio_pct; /* (hundredths: 25 = 0.25) */
+	uint8_t         refine_gap;
+	uint8_t         dac_min_step;
+};
+
+static const struct af_lens_tune af_lens_tunes[] = {
+	[SENSOR_WIDE] = {
+		.max_step = 899, .step_index = { 0, 300, 500, 600 },
+		.step_large = { 60, 60, 60, 60 }, .step_small = { 15, 15, 15, 15 },
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 1,
+	},
+	[SENSOR_FRONT] = {
+		.max_step = 399, .step_index = { 0, 100, 200, 300 },
+		.step_large = { 30, 20, 20, 30 }, .step_small = { 10, 10, 10, 10 },
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 5,
+	},
+	[SENSOR_ULTRA] = {
+		.max_step = 399, .step_index = { 100, 270, 320, 350 },
+		.step_large = { 30, 20, 10, 30 }, .step_small = { 4, 4, 4, 4 },
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 20, .dac_min_step = 5,
+	},
+	[SENSOR_TELE] = {
+		.max_step = 1799, .step_index = { 0, 600, 1000, 1200 },
+		.step_large = { 60, 60, 60, 60 }, .step_small = { 7, 7, 7, 7 },
+		.fine_steps = 5, .fine_ratio_pct = 25, .refine_gap = 50, .dac_min_step = 1,
+	},
+};
+
+static const struct af_lens_tune *
+af_tune_for(unsigned sensor)
+{
+	if (sensor >= SENSOR_WIDE && sensor <= SENSOR_TELE && af_lens_tunes[sensor].max_step != 0) {
+		return &af_lens_tunes[sensor];
+	}
+	return &af_lens_tunes[SENSOR_WIDE];
+}
+
+/* one of HyperOS's four-entry, position-indexed step tables, in our 0..AF_FAR positions */
+static unsigned
+af_tune_step(const struct af_lens_tune *t, unsigned pos, const uint8_t value[4])
+{
+	uint32_t hpos;
+	unsigned i = 0, j;
+
+	if (pos > AF_FAR) {
+		pos = AF_FAR;
+	}
+	hpos = (uint32_t)t->max_step * (AF_FAR - pos) / AF_FAR;
+	for (j = 1; j < 4; j++) {
+		if (hpos >= t->step_index[j]) {
+			i = j;
+		}
+	}
+	return ((unsigned)value[i] * AF_FAR + t->max_step / 2) / t->max_step;
+}
+
+static unsigned
+af_coarse_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = af_tune_step(t, pos, t->step_large);
+
+	return s > 0 ? s : 1;
+}
+
+static unsigned
+af_fine_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = af_tune_step(t, pos, t->step_small);
+
+	return s > 0 ? s : 1;
+}
+
+/* the final pass's step: the small table's step times HyperOS's fine_search_step_ratio */
+static unsigned
+af_final_step(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned s = (af_fine_step(t, pos) * t->fine_ratio_pct + 50) / 100;
+
+	if (s < t->dac_min_step) {
+		s = t->dac_min_step;
+	}
+	return s > 0 ? s : 1;
+}
+
+/* number_of_fine_search_step fine steps each side of the coarse peak */
+static unsigned
+af_fine_radius(const struct af_lens_tune *t, unsigned pos)
+{
+	return af_fine_step(t, pos) * t->fine_steps;
+}
+
+/* refine_center_range_gap HyperOS steps each side of the peak, converted to our positions */
+static unsigned
+af_refine_radius(const struct af_lens_tune *t, unsigned pos)
+{
+	unsigned r = ((unsigned)t->refine_gap * AF_FAR + t->max_step / 2) / t->max_step;
+	unsigned s = af_final_step(t, pos);
+
+	return r < s ? s : r;
+}
 
 struct af {
 	int             state;
@@ -2025,6 +2157,7 @@ struct af {
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
 	uint64_t        moved_at;       /* when the last focus command was written */
+	unsigned        coarse;         /* this lens's current coarse step, from its HyperOS tables */
 };
 
 struct focus_cmdid_echo {
@@ -2272,10 +2405,11 @@ static void
 af_go(int device, struct af *af, uint32_t target)
 {
 	struct hakios_camera_command c = { .command = HAKIOS_CAMERA_FOCUS };
+	const uint32_t step = af->coarse > 0 ? af->coarse : 1u;
 
 	af->target = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
-	c.a = af->at < af->target ? (af->target - af->at > AF_STEP ? af->at + AF_STEP : af->target) :
-	    (af->at - af->target > AF_STEP ? af->at - AF_STEP : af->target);
+	c.a = af->at < af->target ? (af->target - af->at > step ? af->at + step : af->target) :
+	    (af->at - af->target > step ? af->at - step : af->target);
 	af->at = c.a;
 	/*
 	 * The lens settles in a few milliseconds; what is spoilt is the frame being exposed while it moved
@@ -2297,10 +2431,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 {
 	float level, sharpness;
 	const bool tele = f->sensor == SENSOR_TELE;
-	const unsigned fine = tele ? (af->fine_final ? 2u : 8u) :
-	    af->fine_final ? (f->sensor == SENSOR_ULTRA ? 5u : 2u) : (unsigned)AF_FINE;
-	const unsigned fine_radius = tele ? (af->fine_final ? 4u : (unsigned)AF_STEP / 2u) :
-	    af->fine_final ? (f->sensor == SENSOR_ULTRA ? 10u : 4u) : (unsigned)(2 * AF_FINE);
+	const struct af_lens_tune *tune = af_tune_for(f->sensor);
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
@@ -2309,6 +2440,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	if (af->at == 0 && af->target == 0) {
 		af->at = af->target = f->focus;         /* (where the kernel put it) */
 	}
+	af->coarse = af_coarse_step(tune, af->at);
 	if (af->wait > 0) {
 		af->wait--;
 		return;
@@ -2364,6 +2496,10 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af_read_tune(af);
 		say("focus: schedule wait=%d fine=%d final=%d tof=%d tof_force=%u", af->wait_override, !af->skip_fine,
 		    !af->skip_final, !af->skip_tof, af->tof_override_mm);
+		say("focus: sensor %u HyperOS AF: max_step %u coarse %u fine %u x %u (radius %u) final %u (radius %u) ratio %u%% gap %u",
+		    f->sensor, tune->max_step, af_coarse_step(tune, af->at), af_fine_step(tune, af->at), tune->fine_steps,
+		    af_fine_radius(tune, af->at), af_final_step(tune, af->at), af_refine_radius(tune, af->at),
+		    tune->fine_ratio_pct, tune->refine_gap);
 		/*
 		 * (2026-12-30) No extra settle frames on the tele photo's moves.  Its kernel move polls the
 		 * actuator's 0x6024 status until ready before the next frame (camera_sm8850.c, tele_lens_move);
@@ -2407,14 +2543,16 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 					return;
 				}
 				if (!af->tof_full) {
-					say("focus: ToF %u mm -> position %d, current %u (within %d); local fine refine +/-%d",
-					    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND, AF_TOF_NEAR);
+					const unsigned local = af_refine_radius(tune, af->at);
+
+					say("focus: ToF %u mm -> position %d, current %u (within %d); local fine refine +/-%u",
+					    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND, local);
 					af->state = AF_FINE_SEARCH;
 					af->best = af->start = af->at;
 					af->best_sharpness = sharpness;
 					af->fine_final = false;
-					af->fine_to = af->at + AF_TOF_NEAR > AF_FAR ? AF_FAR : af->at + AF_TOF_NEAR;
-					af_go(device, af, af->at > AF_TOF_NEAR + AF_NEAR ? af->at - AF_TOF_NEAR : AF_NEAR);
+					af->fine_to = af->at + local > AF_FAR ? AF_FAR : af->at + local;
+					af_go(device, af, af->at > local + AF_NEAR ? af->at - local : AF_NEAR);
 					return;
 				}
 				say("focus: ToF %u mm -> position %d, current %u (within %d); full image AF refine (tof_full)",
@@ -2428,33 +2566,34 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->state = AF_CLIMB;
 		af->best = af->start = af->at;
 		af->best_sharpness = sharpness;
-		af->way = af->at + AF_STEP > AF_FAR ? -1 : 1;
+		af->way = af->at + af->coarse > AF_FAR ? -1 : 1;
 		af->turned = false;
 		af->worse = 0;
 		af->steps = 0;
-		say("focus: start climb from %u (sensor %u)", af->at, f->sensor);
-		af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+		say("focus: start climb from %u (sensor %u, step %u)", af->at, f->sensor, af->coarse);
+		af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
 		return;
 	case AF_TOF_MOVE:
 		/*
 		 * The ToF position is reached.  The distance is a strong prior for the GN8, so the image
-		 * only refines locally: +-40 around the prediction (step 8), then the existing +-4 step 2
-		 * pass.  The full coarse climb let noise on a flat wall carry a 1 m lens from 222 to 310;
-		 * tof_full=1 restores that climb for A/B, or when the subject may not fill the ToF FOV.
+		 * only refines locally: this lens's HyperOS fine radius around the prediction, in its
+		 * fine steps, then the final pass over refine_center_range_gap.  The full coarse climb
+		 * let noise on a flat wall carry a 1 m lens from 222 to 310; tof_full=1 restores that
+		 * climb for A/B, or when the subject may not fill the ToF FOV.
 		 */
 		if (af->tof_full) {
 			af->state = AF_CLIMB;
 			af->best = af->start = af->at;
 			af->best_sharpness = sharpness;
-			af->way = af->at + AF_STEP > AF_FAR ? -1 : 1;
+			af->way = af->at + af->coarse > AF_FAR ? -1 : 1;
 			af->turned = false;
 			af->worse = 0;
 			say("focus: ToF position %u reached; full image AF refine", af->at);
-			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+			af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
 			return;
 		}
 		{
-			const unsigned local = tele ? (unsigned)AF_TOF_LOCAL : (unsigned)AF_TOF_LOCAL_WIDE;
+			const unsigned local = af_fine_radius(tune, af->at);
 
 			af->state = AF_FINE_SEARCH;
 			af->best = af->start = af->at;
@@ -2466,7 +2605,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		return;
 	case AF_CLIMB: {
-		int next = (int)af->at + af->way * AF_STEP;
+		int next = (int)af->at + af->way * (int)af->coarse;
 		bool end = next < AF_NEAR || next > AF_FAR;
 
 		if (sharpness > af->best_sharpness * 1.02f) {
@@ -2480,7 +2619,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, (uint32_t)next);
 			return;
 		}
-		next = (int)af->best - af->way * AF_STEP;
+		next = (int)af->best - af->way * (int)af->coarse;
 		if (!af->turned && af->best == af->start && next >= AF_NEAR && next <= AF_FAR) {
 			/* not sharper that way at all: the other way, from where it started */
 			af->turned = true;
@@ -2495,10 +2634,14 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, af->best);
 			return;
 		}
-		af->state = AF_FINE_SEARCH;
-		af->best_sharpness = -1;       /* (select afresh among the fine measurements) */
-		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
-		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		{
+			const unsigned fine_radius = af_fine_radius(tune, af->best);
+
+			af->state = AF_FINE_SEARCH;
+			af->best_sharpness = -1;       /* (select afresh among the fine measurements) */
+			af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+			af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		}
 		return;
 	}
 	case AF_SWEEP:
@@ -2516,17 +2659,23 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		} else if (sharpness < af->best_sharpness * 0.85f) {
 			af->worse++;
 		}
-		if (af->worse < 2 && (int)af->at + af->way * AF_STEP >= AF_NEAR &&
-		    (int)af->at + af->way * AF_STEP <= AF_FAR) {
-			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
+		if (af->worse < 2 && (int)af->at + af->way * (int)af->coarse >= AF_NEAR &&
+		    (int)af->at + af->way * (int)af->coarse <= AF_FAR) {
+			af_go(device, af, (uint32_t)((int)af->at + af->way * (int)af->coarse));
 			return;
 		}
-		af->state = AF_FINE_SEARCH;
-		af->best_sharpness = -1;
-		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
-		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		{
+			const unsigned fine_radius = af_fine_radius(tune, af->best);
+
+			af->state = AF_FINE_SEARCH;
+			af->best_sharpness = -1;
+			af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
+			af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
+		}
 		return;
-	case AF_FINE_SEARCH:
+	case AF_FINE_SEARCH: {
+		const unsigned fine = af->fine_final ? af_final_step(tune, af->at) : af_fine_step(tune, af->at);
+
 		if (tele) {
 			say("focus: fine: %u %.4f (+%lld ms after move, exp %llu ms)", af->at, sharpness,
 			    (long long)ms_between(af->moved_at, f->time),
@@ -2548,18 +2697,17 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 				return;
 			}
 			/*
-			 * (2027-01-01) Every module finishes with a finer pass around the coarse best: the
-			 * telephoto +-4 in steps of 2; the wide and front +-4 in steps of 2; the
-			 * ultra-wide's 10-bit DAC moves about 0.22 units per position, so its steps are
-			 * 5 positions (+-10) to stay on whole DAC counts.
+			 * (2027-01-01) Every module finishes with a finer pass around the best: its
+			 * HyperOS refine_center_range_gap each side, in steps of the small table's
+			 * step times fine_search_step_ratio (at least one actuator DAC count).
 			 */
 			{
-				const unsigned final_radius = tele ? 4u : (f->sensor == SENSOR_ULTRA ? 10u : 4u);
+				const unsigned final_radius = af_refine_radius(tune, af->best);
 
 				af->fine_final = true;
 				af->fine_to = af->best + final_radius > AF_FAR ? AF_FAR : af->best + final_radius;
 				say("focus: fine: coarse best %u %.4f; final pass +-%u step %u", af->best, af->best_sharpness,
-				    final_radius, tele ? 2u : (f->sensor == SENSOR_ULTRA ? 5u : 2u));
+				    final_radius, af_final_step(tune, af->best));
 				af_go(device, af, af->best > final_radius + AF_NEAR ? af->best - final_radius : AF_NEAR);
 			}
 			return;
@@ -2567,6 +2715,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->state = AF_SETTLE;
 		af_go(device, af, af->best);
 		return;
+	}
 	case AF_SETTLE:
 		af->state = AF_WATCH;
 		af->sharpness = sharpness;
