@@ -266,8 +266,12 @@ static unsigned sda_pin, scl_pin;
 /*
  * (2026-12-03) half a bit's time, microseconds: 5 (about 100 kHz, as ever) unless boot-arg cam8_i2c_us=N says otherwise
  * -- the wide's table is ~9400 bytes, most of the back camera's slow start (camera_timing lines say how long)
+ *
+ * (2027-01-01) cam8_i2c_ns=N sets the half-bit directly in nanoseconds (clamped to 250..50000) and takes
+ * precedence over cam8_i2c_us when non-zero; 500 is half the old 1 us setting, a faster I2C bus.
  */
 static uint32_t i2c_half_us = 2;        /* (12-03: 2 since owner's test -- both cameras normal, back opens in ~1.5 s) */
+static uint32_t i2c_half_ns;            /* the finer setting (cam8_i2c_ns); 0: use i2c_half_us */
 static uint64_t i2c_half_ticks;         /* the same in mach_absolute_time's ticks (hakios_cam8_init()) */
 /*
  * boot-arg cam8_pause_max=N: each of a table's pauses at most N ms (0: as traced). Default 30 since 12-03: the wide's
@@ -294,6 +298,7 @@ static void
 i2c_set_half_us(uint32_t us)
 {
 	i2c_half_us = us;
+	i2c_half_ns = 0;
 	nanoseconds_to_absolutetime((uint64_t)us * 1000, &i2c_half_ticks);
 }
 
@@ -1957,8 +1962,8 @@ sensor_table(uint8_t address, const uint8_t *t, unsigned size)
 		bytes += t[o + 2];
 		o += 3u + t[o + 2];
 	}
-	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u us\n", writes,
-	    bytes, failed, paused, i2c_half_us);
+	say("sensor: table written: %u writes, %u bytes, %u not acknowledged; %u ms of its pauses; I2C half-bit %u ns\n", writes,
+	    bytes, failed, paused, i2c_half_ns ? i2c_half_ns : i2c_half_us * 1000);
 	return failed == 0;
 }
 
@@ -4934,15 +4939,26 @@ hakios_cam8_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("cam8_i2c_us", &i2c_half_us, sizeof(i2c_half_us));
+	(void)PE_parse_boot_argn("cam8_i2c_ns", &i2c_half_ns, sizeof(i2c_half_ns));
 	(void)PE_parse_boot_argn("cam8_diag", &cam_diag, sizeof(cam_diag));
-	if (i2c_half_us == 0 || i2c_half_us > 50) {
-		i2c_half_us = 5;
+	if (i2c_half_ns != 0) {
+		if (i2c_half_ns < 250) {
+			i2c_half_ns = 250;
+		} else if (i2c_half_ns > 50000) {
+			i2c_half_ns = 50000;
+		}
+		nanoseconds_to_absolutetime(i2c_half_ns, &i2c_half_ticks);
+	} else {
+		if (i2c_half_us == 0 || i2c_half_us > 50) {
+			i2c_half_us = 5;
+		}
+		nanoseconds_to_absolutetime((uint64_t)i2c_half_us * 1000, &i2c_half_ticks);
 	}
-	nanoseconds_to_absolutetime((uint64_t)i2c_half_us * 1000, &i2c_half_ticks);
 	(void)PE_parse_boot_argn("cam8_pause_max", &pause_max, sizeof(pause_max));
 	(void)PE_parse_boot_argn("cam8_43", &cam_43, sizeof(cam_43));
-	say("started by %s: level %u (I2C half-bit %u us = %llu ticks%s; table pauses %s)\n", by_cam8 ? "cam8=N" : "cam=5", level,
-	    i2c_half_us, i2c_half_ticks, cam_diag ? ", cam8_diag" : "", pause_max ? "capped" : "as traced");
+	say("started by %s: level %u (I2C half-bit %u ns = %llu ticks%s; table pauses %s)\n", by_cam8 ? "cam8=N" : "cam=5", level,
+	    i2c_half_ns ? i2c_half_ns : i2c_half_us * 1000, i2c_half_ticks, cam_diag ? ", cam8_diag" : "",
+	    pause_max ? "capped" : "as traced");
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
