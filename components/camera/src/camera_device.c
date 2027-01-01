@@ -2576,7 +2576,7 @@ ms_between(uint64_t then, uint64_t now)
  *   tof=0     no ToF pre-position: the old contrast climb from the lens's present position
  *   tof_mm=N  test injection: behave as if the ToF range were N mm (100..5000 is usable; 0 off)
  *   tof_full=1 after the ToF position use the old full image climb, not the local fine scans
- * The camera process reads it afresh for each search, so a limit can be tried without a reboot.
+ * The camera process reads it once when a camera starts and again when the lens changes, not on every AF frame.
  */
 static void
 af_read_tune(struct af *af)
@@ -2870,7 +2870,6 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	{
 		bool tof = false;
 
-		af_read_tune(af);
 		/*
 		 * (2027-01-01) ToF also watches an in-focus scene: a subject that moves a good deal closer or
 		 * further while the contrast stays put (a flat wall) must not leave the lens where it was.
@@ -2950,7 +2949,6 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		}
 		af->now = false;
 		af->fine_final = false;
-		af_read_tune(af);
 		say("focus: schedule wait=%d fine=%d final=%d tof=%d tof_force=%u", af->wait_override, !af->skip_fine,
 		    !af->skip_final, !af->skip_tof, af->tof_override_mm);
 		say("focus: sensor %u HyperOS AF: max_step %u coarse %u fine %u x %u (radius %u) final %u (radius %u) ratio %u%% gap %u",
@@ -3479,6 +3477,7 @@ worker(void *context)
 		s->awb_locked_by_video = false;
 	}
 	isp_init(&isp);
+	af_read_tune(&af);
 #ifdef HAKIOS_IOS27
 	/*
 	 * (2026-12-01) The camera this stream is, told before the first frame: the kernel otherwise starts its LAST sensor
@@ -3700,6 +3699,7 @@ worker(void *context)
 			cct = -1;
 			memset(&af, 0, sizeof(af));
 			af.wait_override = 0;
+			af_read_tune(&af);
 		}
 		/*
 		 * The tuning is loaded before measuring now.  Otherwise the first frame's AWB used the
