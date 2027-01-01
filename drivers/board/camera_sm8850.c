@@ -2916,6 +2916,134 @@ tele_cal_read(void)
 }
 
 /*
+ * (2027-01-01) The other three modules' EEPROMs share the GN8's layout: block 1 has its valid flag at
+ * 0x27, its AF calibration data at 0x28..0x42 and checksum at 0x43.  The two focus points there are
+ * again chartDistanceCM (cm) and DACValue, 16 bits each, high byte first, after a 16-bit count (2) at
+ * 0x29.  The P24U128's I2C address differs per board: scan the usual 0x50..0x57 and the wide's 0x59.
+ * The data is read at lens start (before the stream), never while frames are flowing: the read of
+ * the AF block is a few tens of bytes, so it does not delay the start.
+ */
+struct lens_af_cal {
+	bool            ok;
+	uint8_t         addr;
+	uint32_t        far_dac, near_dac;
+	uint32_t        far_mm, near_mm;
+};
+static struct lens_af_cal lens_cal[4];
+
+static bool
+lens_af_parse(const uint8_t p[29], uint32_t max_dac, unsigned *points, uint32_t *far_dac,
+    uint32_t *near_dac, uint32_t *far_mm, uint32_t *near_mm)
+{
+	uint32_t sum = 0, c[8], d[8], f, n;
+
+	if (p[0] != 1) {
+		return false;
+	}
+	for (unsigned i = 1; i < 28; i++) {
+		sum += p[i];
+	}
+	if (sum % 0xff + 1 != p[28]) {
+		return false;
+	}
+	n = (uint32_t)p[2] << 8 | p[3];
+	if (n < 2 || n > 6) {
+		return false;
+	}
+	for (unsigned i = 0; i < n; i++) {
+		c[i] = (uint32_t)p[4 + 4 * i] << 8 | p[5 + 4 * i];
+		d[i] = (uint32_t)p[6 + 4 * i] << 8 | p[7 + 4 * i];
+		if (c[i] == 0 || d[i] > max_dac) {
+			return false;
+		}
+		/* further chart = smaller DAC; the points must be ordered by dioptres */
+		for (unsigned j = 0; j < i; j++) {
+			if ((c[i] > c[j]) != (d[i] < d[j])) {
+				return false;
+			}
+		}
+	}
+	f = 0;
+	for (unsigned i = 1; i < n; i++) {
+		if (c[i] > c[f]) {
+			f = i;
+		}
+	}
+	unsigned near_i = 0;
+	for (unsigned i = 1; i < n; i++) {
+		if (c[i] < c[near_i]) {
+			near_i = i;
+		}
+	}
+	if (c[f] == c[near_i] || c[f] < 50 || c[near_i] < 2) {
+		return false;
+	}
+	if (d[near_i] <= d[f] || d[near_i] - d[f] < 20) {
+		return false;
+	}
+	*points = n;
+	*far_mm = c[f] * 10u;
+	*near_mm = c[near_i] * 10u;
+	*far_dac = d[f];
+	*near_dac = d[near_i];
+	return true;
+}
+
+static bool
+lens_cal_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+	uint8_t p[29];
+	uint32_t max_dac;
+	bool said_bad = false;
+
+	if (cur == &links[3]) {
+		return tele_cal.ok;
+	}
+	idx = (unsigned)(cur - links);
+	if (idx >= 4) {
+		return false;
+	}
+	if (lens_cal[idx].ok) {
+		return true;
+	}
+	max_dac = cur == &links[2] ? 4095u : 1023u;
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i];
+
+		if (!eeprom_read(a, 0x27, p, sizeof(p)) || all_the_same(p, sizeof(p))) {
+			continue;
+		}
+		unsigned points = 0;
+
+		if (lens_af_parse(p, max_dac, &points, &lens_cal[idx].far_dac, &lens_cal[idx].near_dac,
+		    &lens_cal[idx].far_mm, &lens_cal[idx].near_mm)) {
+			lens_cal[idx].ok = true;
+			lens_cal[idx].addr = a;
+			say("lens: %s: AF calibration from the EEPROM at 0x%02x (%u points): far %u cm (DAC %u), near %u cm (DAC %u)\n",
+			    cur->name, a, points, lens_cal[idx].far_mm / 10u, lens_cal[idx].far_dac,
+			    lens_cal[idx].near_mm / 10u, lens_cal[idx].near_dac);
+			return true;
+		}
+		if (!said_bad) {
+			char hex[3 * sizeof(p) + 1];
+			char *h = hex;
+
+			said_bad = true;
+			for (unsigned k = 0; k < sizeof(p); k++) {
+				h += snprintf(h, 4, " %02x", p[k]);
+			}
+			say("lens: %s: EEPROM 0x%02x has no valid AF block (flag %u, checksum %u)\n",
+			    cur->name, a, p[0], p[28]);
+			say("lens: %s: EEPROM block%s\n", cur->name, hex);
+		}
+	}
+	say("lens: %s: no AF calibration in an EEPROM: the built-in focus range stays\n", cur->name);
+	return false;
+}
+
+/*
  * (12-30) the GN8's two focus points, for the ToF pre-position: { far chart distance (mm), near chart
  * distance (mm), far DAC, near DAC }.  Userland's focus position 0 is the far point and 768 the near
  * one (tele_lens_dac()), so the reciprocal-distance interpolation needs exactly these four numbers.
@@ -3400,8 +3528,12 @@ static uint32_t
 pd9302ab_dac(uint32_t pos)
 {
 	uint32_t far, near;
+	unsigned idx = cur == &links[0] ? 0 : 1;
 
-	if (cur == &links[0]) {
+	if (lens_cal[idx].ok) {
+		far = lens_cal[idx].far_dac;
+		near = lens_cal[idx].near_dac;
+	} else if (cur == &links[0]) {
 		far = PD9302AB_FRONT_FAR_DAC;
 		near = PD9302AB_FRONT_NEAR_DAC;
 	} else {
@@ -3527,16 +3659,37 @@ pd9302ab_start(uint32_t pos)
 }
 
 /* the lens woken and walked (steps of 100 codes, 2 ms apart: no knock) from its rest to `pos' */
+/*
+ * (2027-01-01) The wide AK7316's code for userland position 0 (far) .. 768 (the near calibration
+ * point), from its EEPROM: 433 at 2000 cm and 3671 at 10 cm on this module.  Without the EEPROM
+ * the old fixed mapping (LENS_BASE + 3 x position) remains.  The code is the 12-bit actuator code.
+ */
+#define WIDE_LENS_POS_FAR       768u
+static uint32_t
+lens_code_at(uint32_t pos)
+{
+	if (cur == &links[2] && lens_cal[2].ok) {
+		if (pos > WIDE_LENS_POS_FAR) {
+			pos = WIDE_LENS_POS_FAR;
+		}
+		return lens_cal[2].far_dac + (lens_cal[2].near_dac - lens_cal[2].far_dac) * pos / WIDE_LENS_POS_FAR;
+	}
+	return LENS_BASE + 3 * pos;
+}
+
 static void
 lens_start(uint32_t pos)
 {
 	uint8_t wake = 0x00;
-	uint32_t to = LENS_BASE + 3 * pos, code = LENS_PARK;
+	uint32_t to, code = LENS_PARK;
 
 	lens_at = HAKIOS_CAMERA_NO_FOCUS;
 	if (lens_address() == 0) {
 		return;
 	}
+	/* (the AF calibration block of front/ultra/wide; the telephoto reads its own together with OIS) */
+	(void)lens_cal_read();
+	to = lens_code_at(pos);
 	if (cur == &links[0] || cur == &links[1]) {
 		if (!pd9302ab_start(pos)) {
 			say("lens: PD9302AB %s refuses its init or position: no focus\n", cur->name);
@@ -3635,7 +3788,7 @@ lens_stop(void)
 		say("lens: PD9302AB %s left to its sensor's power-down\n", cur->name);
 		return;
 	}
-	for (code = LENS_BASE + 3 * lens_at; code != LENS_PARK;) {
+	for (code = lens_code_at(lens_at); code != LENS_PARK;) {
 		code = code > LENS_PARK ? (code - LENS_PARK > 100 ? code - 100 : LENS_PARK) :
 		    (LENS_PARK - code > 100 ? code + 100 : LENS_PARK);
 		(void)lens_code(code);
@@ -3800,7 +3953,7 @@ sensor_stream(const struct sensor *s)
 								    pd9302ab_dac(want));
 							}
 						} else {
-							ok = lens_code(LENS_BASE + 3 * want);
+							ok = lens_code(lens_code_at(want));
 						}
 
 						if (!ok) {
