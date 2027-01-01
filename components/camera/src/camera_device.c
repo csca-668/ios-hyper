@@ -1954,8 +1954,9 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			isp_denoise_still(job.isp, py, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), puv,
 			    CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height);
 			mach_timebase_info(&dtb);
-			say("StillImage: HyperOS REAR_MAIN denoise strength %.2f in %.0f ms", job.isp->denoise,
-			    (double)(mach_absolute_time() - dbegan) * dtb.numer / dtb.denom / 1e6);
+			say("StillImage: HyperOS %s denoise strength %.2f in %.0f ms",
+			    job.f->sensor == SENSOR_ULTRA ? "UltraWide" : job.f->sensor == SENSOR_TELE ? "Tele" : "REAR_MAIN",
+			    job.isp->denoise, (double)(mach_absolute_time() - dbegan) * dtb.numer / dtb.denom / 1e6);
 		}
 	}
 	if (job.still) {
@@ -2044,6 +2045,53 @@ svq_denoise_strength(const struct hakios_camera_frame *f)
 		}
 	}
 	return table[sizeof(table) / sizeof(table[0]) - 1].strength;
+}
+
+/*
+ * (2027-01-01) The other rear lenses have no ModelAlgo4K gain-to-strength table of their own.
+ * HyperOS's ainr_v1_params.json gives their AINR noise models (ISO lists, calib_k, calib_b;
+ * K_norm is 8 like the wide sensor).  At a mid-grey linear signal of 0.18 the noise variance
+ * is k * 0.18 + b.  The thresholds below are the analog gains at which each lens's variance
+ * equals the wide sensor's at the gain-index thresholds of the REAR_MAIN table above
+ * (36, 80, 140, 180, 220, 240, 256), found by linearly interpolating both calibration curves.
+ * They therefore reuse the same 0.63..0.88 strengths for the same noise level.  The ultra-wide
+ * uses its UltraWide (OV50M) curve and the telephoto its Tele2 (S5KGN8) curve.  The front
+ * camera has no AINR noise model in the phone's configuration and is left out for now.
+ */
+static float
+hyperos_denoise_strength(const struct hakios_camera_frame *f)
+{
+	static const struct { float max_gain, strength; } ultra[] = {
+		{ 0.11733f, 0.63f }, { 0.99010f, 0.68f }, { 2.19639f, 0.73f }, { 2.50536f, 0.80f },
+		{ 3.21019f, 0.83f }, { 3.59129f, 0.85f }, { 3.89618f, 0.88f },
+	};
+	static const struct { float max_gain, strength; } tele[] = {
+		{ 1.37148f, 0.63f }, { 2.89727f, 0.68f }, { 5.02293f, 0.73f }, { 5.55938f, 0.80f },
+		{ 6.80420f, 0.83f }, { 7.50530f, 0.85f }, { 8.06559f, 0.88f },
+	};
+	const struct { float max_gain, strength; } *table;
+	size_t n, i;
+	double analog;
+
+	if (f->sensor == SENSOR_WIDE) {
+		return svq_denoise_strength(f);
+	}
+	if (f->sensor == SENSOR_ULTRA) {
+		table = ultra;
+		n = sizeof(ultra) / sizeof(ultra[0]);
+	} else if (f->sensor == SENSOR_TELE) {
+		table = tele;
+		n = sizeof(tele) / sizeof(tele[0]);
+	} else {
+		return 0.0f;
+	}
+	analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1.0;
+	for (i = 0; i < n; i++) {
+		if (analog <= table[i].max_gain) {
+			return table[i].strength;
+		}
+	}
+	return table[n - 1].strength;
 }
 
 /*
@@ -3347,7 +3395,7 @@ worker(void *context)
 		isp.ae_max_gain = s->ae_max_gain;
 		isp.chroma_nr = s->chroma_nr;
 		isp.temporal_nr = s->temporal_nr;
-		isp.denoise = !nv12 && f->sensor == SENSOR_WIDE && s->chroma_nr ? svq_denoise_strength(f) : 0.0f;
+		isp.denoise = !nv12 && s->chroma_nr ? hyperos_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}

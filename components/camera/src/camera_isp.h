@@ -83,7 +83,7 @@ struct isp {
 	bool            ae_lock_prev;   /* (was locked on the previous frame; edge detection) */
 	int32_t         ae_max_gain;    /* (AEMaxGain in the frames' gain units; 0 leaves the sensor's gain_max) */
 	bool            chroma_nr, temporal_nr; /* (the stream's noise-reduction switches) */
-	float           denoise;        /* (still-image NR strength from HyperOS's REAR_MAIN gain table; 0: off) */
+	float           denoise;        /* (still-image NR strength from HyperOS's per-lens noise curves; 0: off) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
