@@ -83,6 +83,7 @@ struct isp {
 	bool            ae_lock_prev;   /* (was locked on the previous frame; edge detection) */
 	int32_t         ae_max_gain;    /* (AEMaxGain in the frames' gain units; 0 leaves the sensor's gain_max) */
 	bool            chroma_nr, temporal_nr; /* (the stream's noise-reduction switches) */
+	float           denoise;        /* (still-image NR strength from HyperOS's REAR_MAIN gain table; 0: off) */
 	float           zoom;           /* the picture is the middle 1/zoom of the sensor each way (1: the whole of it) */
 	float           asked_zoom;     /* the graph's ZoomFactor this zoom stands for (0: zoom itself): the metadata's */
 	bool            turned;         /* the picture turned half round (a sensor mounted the other way up) */
@@ -152,6 +153,8 @@ void isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_fra
     bool video_range);
 void isp_render_full_nv12(const struct isp *isp, const struct hakios_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
+/* the still picture's spatial denoiser (strength isp->denoise; 0 leaves the planes alone) */
+void isp_denoise_still(const struct isp *isp, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height);
 /*
  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if

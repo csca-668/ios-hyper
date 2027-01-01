@@ -1147,6 +1147,145 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
 	free(unpacked);
 }
 
+;
+/*
+ * (2027-01-01) A spatial denoiser for the still picture's NV12 output, guided by HyperOS's
+ * REAR_MAIN ModelAlgo4K denoise strengths (svq_config.json: 0.63 at low sensor gain up to 0.88
+ * at 256/16 = 16x; the per-lens AINR noiseArgs curves are recorded for a later per-lens extension).  The GPU preview is unchanged; this runs once
+ * on the CPU still output after all of its pieces are rendered.
+ * Luma: a 3x3 edge-preserving filter whose range sigma grows with the strength; chroma: a 3x3
+ * same-parity average, blended a little less than luma.  The strength is 0 (off) or 0.63..0.88.
+ */
+void
+isp_denoise_still(const struct isp *isp, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height)
+{
+	float strength = isp->denoise;
+	uint32_t uv_height = height / 2;
+	float sigma, ualpha;
+	int wr[256], i;
+	uint8_t *ring, *out, *rows[3];
+	uint32_t loaded, r, x;
+
+	if (strength <= 0.01f || y == NULL || uv == NULL || width < 3 || height < 3 || width > 8192 ||
+	    y_stride < width || uv_stride < width || uv_height < 2) {
+		return;
+	}
+	sigma = 4.0f + 24.0f * (strength - 0.63f) / 0.25f;
+	sigma = sigma < 2.0f ? 2.0f : sigma > 32.0f ? 32.0f : sigma;
+	for (i = 0; i < 256; i++) {
+		wr[i] = (int)(1024.0f * expf(-(float)(i * i) / (2.0f * sigma * sigma)) + 0.5f);
+	}
+	ring = malloc(3 * (size_t)width);
+	out = malloc((size_t)width);
+	if (ring == NULL || out == NULL) {
+		free(ring);
+		free(out);
+		return;
+	}
+	rows[0] = ring;
+	rows[1] = ring + width;
+	rows[2] = ring + 2 * (size_t)width;
+	memcpy(rows[0], y, width);
+	memcpy(rows[1], height > 1 ? y + y_stride : y, width);
+	loaded = height > 1 ? 1 : 0;
+	for (r = 0; r < height; r++) {
+		const uint8_t *above, *cur, *below;
+
+		if (r + 1 < height && loaded < r + 1) {
+			memcpy(rows[(r + 1) % 3], y + (size_t)(r + 1) * y_stride, width);
+			loaded = r + 1;
+		}
+		above = r > 0 ? rows[(r + 2) % 3] : rows[r % 3];
+		cur = rows[r % 3];
+		below = r + 1 < height ? rows[(r + 1) % 3] : cur;
+		for (x = 0; x < width; x++) {
+			int c = cur[x], acc = 1024 * c, wsum = 1024;
+			int dy, dx;
+
+			for (dy = -1; dy <= 1; dy++) {
+				const uint8_t *row = dy < 0 ? above : dy > 0 ? below : cur;
+
+				for (dx = -1; dx <= 1; dx++) {
+					int xx = (int)x + dx, v, d, spatial, w;
+
+					if (dx == 0 && dy == 0) {
+						continue;
+					}
+					if (xx < 0 || xx >= (int)width) {
+						continue;
+					}
+					v = row[xx];
+					d = v > c ? v - c : c - v;
+					spatial = dx == 0 || dy == 0 ? 1024 : 724;
+					w = (spatial * wr[d]) >> 10;
+					acc += w * v;
+					wsum += w;
+				}
+			}
+			int f = acc / wsum, o = c + (int)(strength * (float)(f - c) + (f >= c ? 0.5f : -0.5f));
+
+			out[x] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+		}
+		memcpy(y + (size_t)r * y_stride, out, width);
+	}
+	free(out);
+	free(ring);
+	/* chroma: the same-parity neighbours of each interleaved Cb/Cr byte, 3x3 */
+	ring = malloc(3 * uv_stride);
+	out = malloc(uv_stride);
+	if (ring == NULL || out == NULL) {
+		free(ring);
+		free(out);
+		return;
+	}
+	rows[0] = ring;
+	rows[1] = ring + uv_stride;
+	rows[2] = ring + 2 * (size_t)uv_stride;
+	memcpy(rows[0], uv, uv_stride);
+	memcpy(rows[1], uv + uv_stride, uv_stride);
+	loaded = 1;
+	ualpha = 0.75f * strength;
+	for (r = 0; r < uv_height; r++) {
+		const uint8_t *above, *cur, *below;
+
+		if (r + 1 < uv_height && loaded < r + 1) {
+			memcpy(rows[(r + 1) % 3], uv + (size_t)(r + 1) * uv_stride, uv_stride);
+			loaded = r + 1;
+		}
+		above = r > 0 ? rows[(r + 2) % 3] : rows[r % 3];
+		cur = rows[r % 3];
+		below = r + 1 < uv_height ? rows[(r + 1) % 3] : cur;
+		for (x = 0; x < width; x++) {
+			int c = cur[x], acc = 4 * c, wsum = 4;
+			int dy, k;
+
+			for (dy = -1; dy <= 1; dy++) {
+				const uint8_t *row = dy < 0 ? above : dy > 0 ? below : cur;
+
+				for (k = -1; k <= 1; k++) {
+					int xx = (int)x + 2 * k, w;
+
+					if (k == 0 && dy == 0) {
+						continue;
+					}
+					if (xx < 0 || xx >= (int)width) {
+						continue;
+					}
+					w = (k == 0 ? 2 : 1) * (dy == 0 ? 2 : 1);
+					acc += w * row[xx];
+					wsum += w;
+				}
+			}
+			int o = c + (int)(ualpha * ((float)acc / wsum - c) + (acc >= c * wsum ? 0.5f : -0.5f));
+
+			out[x] = (uint8_t)(o < 0 ? 0 : o > 255 ? 255 : o);
+		}
+		memcpy(uv + (size_t)r * uv_stride, out, width);
+	}
+	free(out);
+	free(ring);
+}
+
 /* ---- lens shading from a flat field --------------------------------------------------------------------- */
 
 bool

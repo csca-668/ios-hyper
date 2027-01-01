@@ -1943,6 +1943,21 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 		}
 		usleep(200);
 	}
+	if (job.still && job.isp->denoise > 0.0f) {
+		uint8_t *py = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+		uint8_t *puv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+
+		if (py != NULL && puv != NULL) {
+			mach_timebase_info_data_t dtb;
+			uint64_t dbegan = mach_absolute_time();
+
+			isp_denoise_still(job.isp, py, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), puv,
+			    CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height);
+			mach_timebase_info(&dtb);
+			say("StillImage: HyperOS REAR_MAIN denoise strength %.2f in %.0f ms", job.isp->denoise,
+			    (double)(mach_absolute_time() - dbegan) * dtb.numer / dtb.denom / 1e6);
+		}
+	}
 	if (job.still) {
 		static mach_timebase_info_data_t tb;
 
@@ -2003,6 +2018,32 @@ lux_index(const struct isp *isp, const struct hakios_camera_frame *f)
 	double exposure = f->exposure_lines * (double)f->line_ns / 1e9 * f->gain / f->gain_unity * isp->digital;
 
 	return (float)(197 + 46 * log2(exposure > 1e-6 ? exposure / 0.0333 : 1e-6 / 0.0333));
+}
+
+/*
+ * (2027-01-01) HyperOS's REAR_MAIN ModelAlgo4K denoise strength as a function of sensor gain
+ * (svq_config.json: sensor_gain_ranges 0..256 in 1/16x steps; 0.63 at low gain to 0.88 at 16x).
+ * The table is the phone's own; the still ISP uses it as the blend strength of its spatial filter.
+ */
+static float
+svq_denoise_strength(const struct hakios_camera_frame *f)
+{
+	static const struct { unsigned max_gain; float strength; } table[] = {
+		{ 36, 0.63f }, { 80, 0.68f }, { 140, 0.73f }, { 180, 0.80f },
+		{ 220, 0.83f }, { 240, 0.85f }, { 256, 0.88f },
+	};
+	double analog = f->gain_unity ? (double)f->gain / f->gain_unity : 1.0;
+	unsigned gi = (unsigned)(analog * 16.0 + 0.5), i;
+
+	if (gi > 256) {
+		gi = 256;
+	}
+	for (i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+		if (gi <= table[i].max_gain) {
+			return table[i].strength;
+		}
+	}
+	return table[sizeof(table) / sizeof(table[0]) - 1].strength;
 }
 
 /*
@@ -3278,6 +3319,7 @@ worker(void *context)
 		isp.ae_max_gain = s->ae_max_gain;
 		isp.chroma_nr = s->chroma_nr;
 		isp.temporal_nr = s->temporal_nr;
+		isp.denoise = !nv12 && f->sensor == SENSOR_WIDE && s->chroma_nr ? svq_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
 		}
