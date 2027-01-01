@@ -3313,6 +3313,108 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, lsc_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
     0, lsc_cal_sysctl, "A", "the streaming lens's EEPROM lens-shading block: sensor number and 1772 bytes as hex");
 
 /*
+ * (2027-01-01) The modules' WBInfo calibration, read once per boot when their lens starts.  All four of this
+ * phone's ofilm modules use the same EEPROM block: valid flag 0x47, data 0x48..0x50, checksum 0x51 = sum(data)
+ * % 255 + 1.  Their sensor-module files give wbInfoOffset 0x4b and wbqValue 0x400: the three big-endian
+ * 16-bit values at 0x4b..0x50 are Q10 module white-balance figures.  HyperOS also needs the tuning project's
+ * golden-module WB data, so hw.sensors.wb_cal publishes the module calibration rather than pretending these
+ * three values are final AWB gains.  (The alternate semco tele module puts wbInfoOffset at 0x56; this phone's
+ * EEPROM has the ofilm layout, with 0x4b valid and 0x56 erased.)
+ */
+#define WB_FLAG_OFF             0x47u
+#define WB_BLOCK_OFF            0x48u
+#define WB_BLOCK_LEN            9u
+#define WB_CHECKSUM_OFF         0x51u
+#define WB_INFO_OFF             0x4bu
+#define WB_Q_VALUE              0x400u
+static uint8_t lens_wb[4][WB_BLOCK_LEN];
+static bool lens_wb_ok[4];
+
+static bool
+lens_wb_read(void)
+{
+	static const uint8_t addresses[] = { 0x51, 0x50, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59 };
+	unsigned idx;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return false;
+	}
+	idx = (unsigned)(cur - links);
+	if (lens_wb_ok[idx]) {
+		return true;
+	}
+	for (unsigned i = 0; i < sizeof(addresses); i++) {
+		uint8_t a = addresses[i], flag = 0, ck = 0;
+		uint32_t sum = 0, r, g, b;
+
+		if (!eeprom_read(a, WB_FLAG_OFF, &flag, 1) || flag != 1) {
+			continue;
+		}
+		if (!eeprom_read(a, WB_BLOCK_OFF, lens_wb[idx], WB_BLOCK_LEN) ||
+		    !eeprom_read(a, WB_CHECKSUM_OFF, &ck, 1)) {
+			continue;
+		}
+		for (unsigned k = 0; k < WB_BLOCK_LEN; k++) {
+			sum += lens_wb[idx][k];
+		}
+		if (sum % 0xff + 1 != ck) {
+			continue;
+		}
+		r = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 1];
+		g = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 2] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 3];
+		b = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 4] << 8 |
+		    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 5];
+		if (r == 0 || g == 0 || b == 0 || r > 4 * WB_Q_VALUE || g > 4 * WB_Q_VALUE || b > 4 * WB_Q_VALUE) {
+			continue;
+		}
+		OSMemoryBarrier();
+		lens_wb_ok[idx] = true;
+		say("lens: %s: WBInfo from the EEPROM at 0x%02x: R %u G %u B %u (Q10, wbq %u, checksum %u)\n",
+		    cur->name, a, r, g, b, WB_Q_VALUE, ck);
+		return true;
+	}
+	say("lens: %s: no WBInfo calibration in an EEPROM\n", cur->name);
+	return false;
+}
+
+static int
+wb_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[128];
+	unsigned idx, r, g, b;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_wb_ok[idx]) {
+		return ENOENT;
+	}
+	r = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 1];
+	g = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 2] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 3];
+	b = (uint32_t)lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 4] << 8 |
+	    lens_wb[idx][WB_INFO_OFF - WB_BLOCK_OFF + 5];
+	n = snprintf(text, sizeof(text), "%u %u %u %u %u ", cur->ios, r, g, b, WB_Q_VALUE);
+	for (unsigned i = 0; i < WB_BLOCK_LEN; i++) {
+		static const char hexd[] = "0123456789abcdef";
+
+		text[n++] = hexd[lens_wb[idx][i] >> 4];
+		text[n++] = hexd[lens_wb[idx][i] & 15];
+	}
+	text[n] = 0;
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, wb_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, wb_cal_sysctl, "A", "the streaming lens's EEPROM WBInfo calibration: sensor, R, G, B Q10 values, wbqValue and the 9-byte block as hex");
+
+/*
  * (2027-01-01) hw.sensors.eeprom_diag: a root-only diagnostic reader for the EEPROM calibration work
  * (AWB/LSC/PDAF blocks, module data).  It queues accesses to the camera buses, which the streaming
  * thread bit-bangs without a lock, so it has no CTLFLAG_ANYBODY: only root may read or write it.
@@ -4139,6 +4241,7 @@ lens_start(uint32_t pos)
 	/* (the AF calibration block of front/ultra/wide; the telephoto reads its own together with OIS) */
 	(void)lens_cal_read();
 	(void)lens_lsc_read();
+	(void)lens_wb_read();
 	if (pos == LENS_START) {
 		pos = lens_default_start();
 	}

@@ -95,6 +95,10 @@ struct isp {
 	/* the lens's own EEPROM lens shading (drivers/board/camera_sm8850.c): relative sensitivity, 0..1023, R/Gr/Gb/B per cell */
 	uint16_t        unit_lsc[4 * LSC_H * LSC_W];
 	bool            unit_lsc_ok;
+	/* the module's EEPROM WBInfo calibration: R, G, B as Q10 values, with wbqValue their Q scale */
+	uint16_t        unit_wb[3];
+	uint16_t        unit_wb_q;
+	bool            unit_wb_ok;
 	uint8_t         gamma[4096];    /* linear (959 above black is 3836) to 8 bits, sRGB's curve */
 	uint32_t        asked_lines, asked_gain, asked_frame_lines;     /* what AE asked for last */
 	bool            asked;
@@ -167,6 +171,8 @@ bool isp_lsc_from_flat(struct isp *isp, const struct hakios_camera_frame *f, con
 void isp_set_ccm(struct isp *isp, const float m[9]);
 /* the lens's EEPROM lens-shading block (4-byte header 01 55 00 00 and 884 big-endian values); NULL/0 clears it */
 void isp_set_unit_lsc(struct isp *isp, const uint8_t *block, size_t len);
+/* the module's EEPROM WBInfo calibration (three Q10 channel values and their Q scale); any zero clears it */
+void isp_set_unit_wb(struct isp *isp, uint16_t r, uint16_t g, uint16_t b, uint16_t q);
 /* the tuning in PATH (components/camera/tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
 bool isp_load_tuning(struct isp *isp, const char *path);
 /* the colour matrix and lens shading for a scene of this lux index and colour temperature, from the tuning */

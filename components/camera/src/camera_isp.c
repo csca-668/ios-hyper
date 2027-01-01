@@ -1520,6 +1520,16 @@ isp_set_unit_lsc(struct isp *isp, const uint8_t *block, size_t len)
 }
 
 void
+isp_set_unit_wb(struct isp *isp, uint16_t r, uint16_t g, uint16_t b, uint16_t q)
+{
+	isp->unit_wb[0] = r;
+	isp->unit_wb[1] = g;
+	isp->unit_wb[2] = b;
+	isp->unit_wb_q = q;
+	isp->unit_wb_ok = r != 0 && g != 0 && b != 0 && q != 0;
+}
+
+void
 isp_tune(struct isp *isp, float lux_index, float cct)
 {
 	const struct isp_tuning *t = isp->tuning;

@@ -3230,6 +3230,53 @@ load_unit_lsc(struct isp *isp, const struct hakios_camera_frame *f)
 	}
 }
 
+/*
+ * (2027-01-01) The module's WBInfo calibration, out of its EEPROM (drivers/board/camera_sm8850.c:
+ * hw.sensors.wb_cal, the streaming lens, three Q10 values and their Q scale).  HyperOS reads the same block
+ * with the module's wbInfoOffset (0x4b) and wbqValue (0x400) and divides each value by wbqValue.  Its AWB also
+ * compares this against the tuning project's golden-module WB data, so keep these as the module's calibration
+ * rather than treating the three values as a complete white-balance gain from the EEPROM alone.
+ */
+static void
+load_unit_wb(struct isp *isp, const struct hakios_camera_frame *f)
+{
+	char text[128];
+	size_t len = sizeof(text) - 1;
+	unsigned long sensor, r, g, b, q;
+	int error;
+
+	isp_set_unit_wb(isp, 0, 0, 0, 0);
+	error = sysctlbyname("hw.sensors.wb_cal", text, &len, NULL, 0);
+	if (error != 0) {
+		say("the %s's WBInfo: hw.sensors.wb_cal read failed: %s", f->chip, strerror(error));
+		return;
+	}
+	if (len >= sizeof(text)) {
+		len = sizeof(text) - 1;
+	}
+	text[len] = '\0';
+	if (sscanf(text, "%lu %lu %lu %lu %lu", &sensor, &r, &g, &b, &q) != 5) {
+		say("the %s's WBInfo: hw.sensors.wb_cal malformed: %.80s", f->chip, text);
+		return;
+	}
+	if (sensor != f->sensor) {
+		say("the %s's WBInfo: hw.sensors.wb_cal is for sensor %lu, the frame's is %u", f->chip, sensor,
+		    f->sensor);
+		return;
+	}
+	if (r == 0 || g == 0 || b == 0 || q == 0 || r > 65535 || g > 65535 || b > 65535 || q > 65535) {
+		say("the %s's WBInfo: hw.sensors.wb_cal is out of range: %lu %lu %lu %lu", f->chip, r, g, b, q);
+		return;
+	}
+	isp_set_unit_wb(isp, (uint16_t)r, (uint16_t)g, (uint16_t)b, (uint16_t)q);
+	if (isp->unit_wb_ok) {
+		say("the %s's WBInfo from its EEPROM: R %lu G %lu B %lu Q %lu (R/G %.4f, B/G %.4f)", f->chip, r, g, b,
+		    q, (double)r / (double)g, (double)b / (double)g);
+	} else {
+		say("the %s's WBInfo: hw.sensors.wb_cal was not usable", f->chip);
+	}
+}
+
 static void
 load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 {
@@ -3263,6 +3310,7 @@ load_tuning(struct isp *isp, const struct hakios_camera_frame *f)
 		isp->lsc.on = false;
 	}
 	load_unit_lsc(isp, f);
+	load_unit_wb(isp, f);
 }
 
 /* a frame's header as the one its buffer was sized by: whatever the buffer's size and the ISP's reading follow from */
