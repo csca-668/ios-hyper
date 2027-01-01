@@ -11,6 +11,7 @@
  * the picture fills the preview, as AVLayerVideoGravityResizeAspectFill would with one camera.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
 #include <fcntl.h>
 #include <math.h>
 #include <objc/message.h>
@@ -1138,6 +1139,187 @@ cstring_of(id s, char *out, size_t size)
 	}
 }
 
+/*
+ * (2027-01-01) Automatic still flash.
+ *
+ * Camera.app's photo request for Auto has its flashMode already resolved to Off: this capture
+ * stack does not feed AVFoundation's scene monitoring (isFlashScene never becomes true), so the
+ * app resolves Auto to Off itself and our HAL only ever receives ForceFlashOff.  The live choice
+ * is carried by the CAMFlashCommand that CameraUI creates with initWithFlashMode: when the flash
+ * mode changes.  Record that mode, and when the request's settings are built for Auto, a back
+ * camera and a genuinely long exposure, change the request from Off to On.  Explicit Off and On
+ * are the app's own decisions and are left alone.  The persisted
+ * CAMUserPreferenceDesiredFlashMode is only the fallback before any command is seen.
+ */
+static long command_flash_mode = -1;    /* the last CAMFlashCommand's mode (0 Off, 1 On, 2 Auto) */
+static bool flash_hook_tried, flash_hook_ok, flash_position_said;
+
+static long
+desired_flash_mode(void)
+{
+	CFNumberRef n = CFPreferencesCopyAppValue(CFSTR("CAMUserPreferenceDesiredFlashMode"), CFSTR("com.apple.camera"));
+	long mode = 2;
+
+	if (n != NULL) {
+		if (CFGetTypeID(n) == CFNumberGetTypeID()) {
+			CFNumberGetValue(n, kCFNumberLongType, &mode);
+		}
+		CFRelease(n);
+	}
+	return mode;
+}
+
+static long
+ui_flash_mode(void)
+{
+	long mode = __atomic_load_n(&command_flash_mode, __ATOMIC_SEQ_CST);
+
+	if (mode >= 0 && mode <= 2) {
+		return mode;
+	}
+	return desired_flash_mode();
+}
+
+static bool
+flash_scene_dark(float *iso_out, double *seconds_out)
+{
+	float iso = 0;
+	double seconds = 0;
+	id *media = dlsym(RTLD_DEFAULT, "AVMediaTypeVideo");
+	Class dc = objc_getClass("AVCaptureDevice");
+	id dev = media != NULL && *media != nil && dc != Nil ?
+	    ((id (*)(id, SEL, id))objc_msgSend)((id)dc, sel_registerName("defaultDeviceWithMediaType:"), *media) : nil;
+
+	if (dev != nil) {
+		CMTime d = ((CMTime (*)(id, SEL))objc_msgSend)(dev, sel_registerName("exposureDuration"));
+
+		iso = ((float (*)(id, SEL))objc_msgSend)(dev, sel_registerName("ISO"));
+		if (d.timescale > 0) {
+			seconds = (double)d.value / d.timescale;
+		}
+	}
+	if (iso_out != NULL) {
+		*iso_out = iso;
+	}
+	if (seconds_out != NULL) {
+		*seconds_out = seconds;
+	}
+	/* (the ISO property stays at the format's minimum here; the exposure time is the sign) */
+	return seconds > 0 && (seconds >= 0.03 || iso * seconds >= 10.0);
+}
+
+/* the AVCaptureDevice in the request's CAMCaptureCommandContext: back 1, front 2, unknown -1 */
+static long
+context_video_position(id context)
+{
+	Ivar iv = NULL;
+	const char *type;
+	id dev;
+
+	if (context == nil) {
+		return -1;
+	}
+	for (Class c = object_getClass(context); c != Nil; c = class_getSuperclass(c)) {
+		iv = class_getInstanceVariable(c, "_currentVideoDevice");
+		if (iv != NULL) {
+			break;
+		}
+	}
+	if (iv == NULL) {
+		return -1;
+	}
+	type = ivar_getTypeEncoding(iv);
+	if (type == NULL || type[0] != '@') {
+		return -1;
+	}
+	dev = object_getIvar(context, iv);
+	if (dev == nil || class_getInstanceMethod(object_getClass(dev), sel_registerName("position")) == NULL) {
+		return -1;
+	}
+	return ((long (*)(id, SEL))objc_msgSend)(dev, sel_registerName("position"));
+}
+
+static id (*original_flash_command_init)(id, SEL, long);
+
+static id
+flash_command_init(id self, SEL sel, long mode)
+{
+	static long last = -1;
+
+	__atomic_store_n(&command_flash_mode, mode, __ATOMIC_SEQ_CST);
+	if (mode != last) {
+		last = mode;
+		say("hakios: Camera: flash command mode %ld\n", mode);
+	}
+	return original_flash_command_init(self, sel, mode);
+}
+
+static id (*original_capture_settings_with_context)(id, SEL, id);
+
+static id
+capture_settings_with_context(id self, SEL sel, id context)
+{
+	id settings = original_capture_settings_with_context(self, sel, context);
+
+	if (settings != nil) {
+		long mode = ((long (*)(id, SEL))objc_msgSend)(settings, sel_registerName("flashMode"));
+
+		if (mode == 0 || mode == 2) {
+			long ui = ui_flash_mode();
+
+			if (ui == 2) {
+				float iso = 0;
+				double seconds = 0;
+				bool dark = flash_scene_dark(&iso, &seconds);
+
+				if (seconds > 0) {
+					long position = context_video_position(context);
+
+					if (position == 1) {
+						if (dark) {
+							if (mode != 1) {
+								((void (*)(id, SEL, long))objc_msgSend)(settings,
+								    sel_registerName("setFlashMode:"), 1);
+							}
+							say("hakios: Camera: Auto still flash On: back camera, dark (ISO %.0f, %.1f ms)\n",
+							    iso, seconds * 1000);
+						} else if (mode == 2) {
+							((void (*)(id, SEL, long))objc_msgSend)(settings,
+							    sel_registerName("setFlashMode:"), 0);
+						}
+					} else if (dark && !flash_position_said) {
+						flash_position_said = true;
+						say("hakios: Camera: Auto flash left Off: camera position %ld is not the back camera\n",
+						    position);
+					}
+				}
+			}
+		}
+	}
+	return settings;
+}
+
+static bool
+hook_auto_flash(void)
+{
+	if (flash_hook_tried) {
+		return flash_hook_ok;
+	}
+	if (objc_getClass("CAMStillImageCaptureRequest") == Nil || objc_getClass("CAMFlashCommand") == Nil) {
+		return false;
+	}
+	flash_hook_tried = true;
+	original_capture_settings_with_context = (id (*)(id, SEL, id))hook_in("CAMStillImageCaptureRequest",
+	    "capturePhotoSettingsWithContext:", (IMP)capture_settings_with_context);
+	original_flash_command_init = (id (*)(id, SEL, long))hook_in("CAMFlashCommand", "initWithFlashMode:",
+	    (IMP)flash_command_init);
+	flash_hook_ok = original_capture_settings_with_context != NULL && original_flash_command_init != NULL;
+	if (flash_hook_ok) {
+		say("hakios: Camera: Auto still flash uses the flash command's mode and the exposure\n");
+	}
+	return flash_hook_ok;
+}
+
 static void *
 zoom_watch(void *arg)
 {
@@ -1146,6 +1328,9 @@ zoom_watch(void *arg)
 	id *media = dlsym(RTLD_DEFAULT, "AVMediaTypeVideo");
 
 	for (int tick = 0; tick < 2400; tick++) {         /* (50 ms ticks: the hook early; the numbers once a second) */
+		if (!flash_hook_tried) {
+			(void)hook_auto_flash();
+		}
 		if (multiplier && !hooked) {
 			hooked = hook_multiplier();
 		}
