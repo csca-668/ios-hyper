@@ -956,7 +956,7 @@ beside the code, so the file named in each heading has the full explanation.
 | `soccp_fcc` | soccp_fcc=MA (popsicle-hyperos.dtb mca_buckchg_jeita max 4000 mA for 13-48 C) |
 | `soccp_icl` | soccp_icl=MA (0: read-only, default 3000 mA with VBUS sag guard) |
 | `soccp_pc_icl` | soccp_pc_icl=MA: PC USB 2.x/unknown host input limit, 500..1500 (default 500) |
-| `soccp_pc_usb3_icl` | soccp_pc_usb3_icl=MA: USB 3.x PC host input limit, 500..1500 (default 1500) |
+| `soccp_pc_usb3_icl` | soccp_pc_usb3_icl=MA: USB 3.x PC host input limit, 500..900 (default 900) |
 | `wls_clr` | — |
 
 ### `bsd/dev/board/soccp_battery.c`

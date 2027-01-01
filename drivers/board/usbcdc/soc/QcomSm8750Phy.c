@@ -738,6 +738,13 @@ QcomSm8850UsbSsPhyInit(const QCOM_SM8750_PHY_PLATFORM *platform, QCOM_SM8750_PHY
             }
             platform->delay_us(platform->cookie, 100u);
         }
+        /* dctl still holds the value from before the stop request.  Read it
+         * again now that the controller has halted so the check below does
+         * not use the stale running state. */
+        if (!rd32(&ctx, QUD_SM8750_DWC3_BASE + DWC3_OFF_DCTL, &dctl)) {
+            ctx.diag->stage = QSM8750_PHY_ERR_IO;
+            return QSM8750_PHY_ERR_IO;
+        }
     }
     if ((dctl & DWC3_DCTL_RUN_STOP) || !(dsts & DWC3_DSTS_DEVCTRLHLT)) {
         ctx.diag->stage = QSM8750_PHY_ERR_NOT_HALTED;

@@ -108,9 +108,10 @@ extern kern_return_t thread_terminate(thread_t thread);
 #define SOCCP_POLL_SECONDS      10
 #define SOCCP_DEFAULT_ICL_MA    3000    /* boot-arg soccp_icl=MA (0: read-only, default 3000 mA with VBUS sag guard) */
 #define SOCCP_PC_USB_ICL_DEFAULT_MA 500u    /* USB 2.x / SDP / unknown PC host default */
-#define SOCCP_PC_USB3_ICL_DEFAULT_MA 1500u  /* USB 3.x SuperSpeed PC host default */
+#define SOCCP_PC_USB3_ICL_DEFAULT_MA 900u   /* USB 3.x SuperSpeed PC host default */
 #define SOCCP_PC_USB_ICL_MIN_MA 500u
 #define SOCCP_PC_USB_ICL_MAX_MA 1500u
+#define SOCCP_PC_USB3_ICL_MAX_MA 900u
 #define SOCCP_PC_RAMP_STEP_MA 100u
 #define SOCCP_PC_RAMP_DWELL_ROUNDS 2u
 #define SOCCP_PC_RAMP_STEP_UP_MV 4450u
@@ -121,7 +122,7 @@ extern kern_return_t thread_terminate(thread_t thread);
  * falls and development repeatedly has to stop to recharge.  USB 2.x and
  * unknown PC ports keep the 500 mA default.  Once the USB gadget reports a
  * SuperSpeed link (5/10 Gbps), the cap soft-steps from 500 mA toward the
- * USB 3.x setting (default 1500 mA) in 100 mA steps.  A step is taken only
+ * USB 3.x setting (default 900 mA) in 100 mA steps.  A step is taken only
  * when VBUS still has margin (>= 4450 mV).  If VBUS falls below 4400 mV the
  * cap backs off one step and that step becomes the stable ceiling for this
  * plug instead of latching at 500 mA.  Both limits remain root-adjustable
@@ -159,9 +160,21 @@ soccp_pc_icl_limit(void)
 }
 
 static uint32_t
+soccp_pc_usb3_clamp_ma(uint32_t v)
+{
+	if (v < SOCCP_PC_USB_ICL_MIN_MA) {
+		return SOCCP_PC_USB_ICL_MIN_MA;
+	}
+	if (v > SOCCP_PC_USB3_ICL_MAX_MA) {
+		return SOCCP_PC_USB3_ICL_MAX_MA;
+	}
+	return v;
+}
+
+static uint32_t
 soccp_pc_usb3_icl_limit(void)
 {
-	return soccp_pc_clamp_ma(soccp_pc_usb3_icl_ma);
+	return soccp_pc_usb3_clamp_ma(soccp_pc_usb3_icl_ma);
 }
 
 static uint32_t
@@ -335,7 +348,7 @@ soccp_pc_usb3_icl_sysctl SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == NULL) {
 		return error;
 	}
-	value = (int)soccp_pc_clamp_ma((uint32_t)value);
+	value = (int)soccp_pc_usb3_clamp_ma((uint32_t)value);
 	__atomic_store_n(&soccp_pc_usb3_icl_ma, (uint32_t)value, __ATOMIC_RELAXED);
 	return 0;
 }
@@ -345,7 +358,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, soccp_pc_icl_ma,
     soccp_pc_icl_sysctl, "I", "PC USB 2.x/unknown host input current limit in mA (500..1500, default 500)");
 SYSCTL_PROC(_kern_hakios, OID_AUTO, soccp_pc_usb3_icl_ma,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    soccp_pc_usb3_icl_sysctl, "I", "USB 3.x PC host input current limit in mA (500..1500, default 1500)");
+    soccp_pc_usb3_icl_sysctl, "I", "USB 3.x PC host input current limit in mA (500..900, default 900)");
 
 static bool
 soccp_usb_host_connected(void)
@@ -1159,8 +1172,8 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_wls", &fastchg_wls, sizeof(fastchg_wls));
 	PE_parse_boot_argn("soccp_pc_icl", &soccp_pc_icl_ma, sizeof(soccp_pc_icl_ma));	/* soccp_pc_icl=MA: PC USB 2.x/unknown host input limit, 500..1500 (default 500) */
 	soccp_pc_icl_ma = soccp_pc_clamp_ma(soccp_pc_icl_ma);
-	PE_parse_boot_argn("soccp_pc_usb3_icl", &soccp_pc_usb3_icl_ma, sizeof(soccp_pc_usb3_icl_ma));	/* soccp_pc_usb3_icl=MA: USB 3.x PC host input limit, 500..1500 (default 1500) */
-	soccp_pc_usb3_icl_ma = soccp_pc_clamp_ma(soccp_pc_usb3_icl_ma);
+	PE_parse_boot_argn("soccp_pc_usb3_icl", &soccp_pc_usb3_icl_ma, sizeof(soccp_pc_usb3_icl_ma));	/* soccp_pc_usb3_icl=MA: USB 3.x PC host input limit, 500..900 (default 900) */
+	soccp_pc_usb3_icl_ma = soccp_pc_usb3_clamp_ma(soccp_pc_usb3_icl_ma);
 	if (fastchg_cp_ma > 5000) {
 		fastchg_cp_ma = 5000;
 	}
