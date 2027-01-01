@@ -2309,8 +2309,9 @@ enum { AF_WATCH, AF_STEADY, AF_TOF_MOVE, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_
  * tof_near_invalid_distance 200 mm, tof_target_margin_switch_to_center_pd
  * 600, and AfExtend near/far triggers at 400/10000 mm.  Our HAL does jump to
  * the ToF position and only refines locally when the ToF range is valid.  The
- * ToF stream is currently invalid (8191 mm / range status 255), so the
- * telephoto falls back to contrast.  Its 60-step large table (26 positions)
+ * ToF stream has reported valid ranges (status 0/5/6); a no-measurement reply
+ * (8191 mm / range status 255) falls back to the contrast search.  Its 60-step
+ * large table (26 positions)
  * is too coarse for that lens's narrow depth of field; use HyperOS's
  * step_size_table_medium (14 -> 6 positions) as the telephoto's coarse step,
  * step_size_table_small (7 -> 3 positions) as its fine step, and
@@ -2463,6 +2464,11 @@ struct af {
 	bool            skip_tof;       /* cam_af_tune tof=0: no ToF pre-position (A/B) */
 	uint32_t        tof_override_mm; /* cam_af_tune tof_mm=N: test the HAL with a fixed range */
 	bool            tof_full;       /* cam_af_tune tof_full=1: old full image climb after ToF (A/B) */
+	bool            tof_ref_valid;  /* the ToF range the lens was last focused at */
+	uint32_t        tof_ref_mm;
+	uint32_t        tof_cand_mm;    /* a different range being confirmed */
+	unsigned        tof_changed;    /* frames it has held */
+	unsigned        tof_sensor;     /* the sensor tof_ref_mm belongs to */
 	float           sum_sharpness, sum_level;
 	unsigned        measured;
 	uint64_t        moved_at;       /* when the last focus command was written */
@@ -2711,6 +2717,36 @@ tof_position(unsigned sensor, uint32_t *tof_mm, unsigned *tof_range_status, unsi
 	return pos;
 }
 
+/*
+ * (2027-01-01) A quiet ToF reading for the in-focus watch: it accepts the same range statuses
+ * (0, 5, 6) and per-lens minimum as tof_position(), honours the cam_af_tune tof_mm=N injection, and
+ * does not log rejected ranges (the watch calls it for every processed frame).
+ */
+static bool
+tof_range_now(const struct af *af, unsigned min_mm, uint32_t *mm)
+{
+	char text[128];
+	size_t n = sizeof(text);
+	int v = -1;
+	unsigned status = 0xff;
+
+	if (af->tof_override_mm != 0) {
+		if (af->tof_override_mm < min_mm || af->tof_override_mm > 5000) {
+			return false;
+		}
+		*mm = af->tof_override_mm;
+		return true;
+	}
+	if (sysctlbyname("hw.sensors.tof", text, &n, NULL, 0) != 0 || sscanf(text, "%d %u %*u", &v, &status) < 2) {
+		return false;
+	}
+	if (v < (int)min_mm || v > 5000 || !(status == 0 || status == 5 || status == 6)) {
+		return false;
+	}
+	*mm = (uint32_t)v;
+	return true;
+}
+
 static void
 af_go(int device, struct af *af, uint32_t target)
 {
@@ -2772,7 +2808,58 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 	af->measured = 0;
 	switch (af->state) {
 	case AF_WATCH:
-		if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
+	{
+		bool tof = false;
+
+		af_read_tune(af);
+		/*
+		 * (2027-01-01) ToF also watches an in-focus scene: a subject that moves a good deal closer or
+		 * further while the contrast stays put (a flat wall) must not leave the lens where it was.
+		 * Three processed frames and a range within 10 % (at least 50 mm) of the first confirm a change;
+		 * a tap-locked lens is not moved.
+		 */
+		if (!locked && f->sensor != SENSOR_FRONT && !af->skip_tof) {
+			uint32_t tmm;
+
+			if (af->tof_sensor != f->sensor) {
+				af->tof_sensor = f->sensor;
+				af->tof_ref_valid = false;
+				af->tof_changed = 0;
+			}
+			if (tof_range_now(af, tune->tof_min_mm, &tmm)) {
+				if (!af->tof_ref_valid) {
+					af->tof_ref_mm = tmm;
+					af->tof_ref_valid = true;
+					af->tof_changed = 0;
+				} else {
+					uint32_t diff = tmm > af->tof_ref_mm ? tmm - af->tof_ref_mm : af->tof_ref_mm - tmm;
+					uint32_t cand = tmm > af->tof_cand_mm ? tmm - af->tof_cand_mm : af->tof_cand_mm - tmm;
+					uint32_t near = af->tof_cand_mm / 10 > 50 ? af->tof_cand_mm / 10 : 50;
+
+					if (diff > 100 && diff * 8 > af->tof_ref_mm) {
+						if (af->tof_changed > 0 && cand <= near) {
+							af->tof_changed++;
+						} else {
+							af->tof_cand_mm = tmm;
+							af->tof_changed = 1;
+						}
+						if (af->tof_changed >= 3) {
+							say("focus: ToF moved %u -> %u mm while in focus; a new search", af->tof_ref_mm, tmm);
+							af->tof_changed = 0;
+							af->tof_ref_valid = false;
+							tof = true;
+						}
+					} else {
+						af->tof_changed = 0;
+					}
+				}
+			} else {
+				af->tof_changed = 0;
+			}
+		}
+		if (tof) {
+			af->unlike = 12;
+		} else if (locked || (af->sharpness > 0 && sharpness > af->sharpness * 0.6f && level > af->level * 0.7f &&
 		    level < af->level * 1.4f)) {
 			af->unlike = 0;
 			return;
@@ -2785,6 +2872,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		af->last_sharpness = sharpness;
 		af->last_level = level;
 		return;
+	}
 	case AF_STEADY:
 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
 			af->steady++;
@@ -3029,10 +3117,20 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 		return;
 	}
 	case AF_SETTLE:
+	{
+		uint32_t tmm;
+
 		af->state = AF_WATCH;
 		af->sharpness = sharpness;
 		af->level = level;
 		af->unlike = 0;
+		af->tof_changed = 0;
+		af->tof_sensor = f->sensor;
+		af->tof_ref_valid = false;
+		if (!af->skip_tof && f->sensor != SENSOR_FRONT && tof_range_now(af, tune->tof_min_mm, &tmm)) {
+			af->tof_ref_mm = tmm;
+			af->tof_ref_valid = true;
+		}
 		if (tele) {
 			say("focus: the lens at %u after %u moves (sharpness %.3f, +%lld ms after move, exp %llu ms)",
 			    af->at, af->steps, sharpness, (long long)ms_between(af->moved_at, f->time),
@@ -3041,6 +3139,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			say("focus: the lens at %u after %u moves (sharpness %.3f)", af->at, af->steps, sharpness);
 		}
 		return;
+	}
 	}
 }
 
