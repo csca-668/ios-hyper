@@ -1152,8 +1152,9 @@ isp_render_still_nv12(const struct isp *isp, const struct hakios_camera_frame *f
  * (2027-01-01) A spatial denoiser for the still picture's NV12 output, guided by HyperOS's
  * ModelAlgo4K denoise strengths (svq_config.json: 0.63 at low sensor gain up to 0.88 at
  * 256/16 = 16x).  The ultra-wide and telephoto use strengths derived from their per-lens AINR
- * noiseArgs curves.  The GPU preview is unchanged; this runs once on the CPU still output after
- * all of its pieces are rendered.
+ * noiseArgs curves; the front OV50M uses the ultra-wide OV50M curve as a fallback.  The GPU
+ * preview is unchanged; this runs once on the CPU still output after all of its pieces are
+ * rendered.
  * Luma: a 3x3 edge-preserving filter whose range sigma grows with the strength; chroma: a 3x3
  * same-parity average, blended a little less than luma.  The strength is 0 (off) or 0.63..0.88.
  */

@@ -2035,7 +2035,8 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
 			    CVPixelBufferGetBytesPerRowOfPlane(pb, 1), width, height);
 			mach_timebase_info(&dtb);
 			say("StillImage: HyperOS %s denoise strength %.2f in %.0f ms",
-			    job.f->sensor == SENSOR_ULTRA ? "UltraWide" : job.f->sensor == SENSOR_TELE ? "Tele" : "REAR_MAIN",
+			    job.f->sensor == SENSOR_ULTRA ? "UltraWide" : job.f->sensor == SENSOR_TELE ? "Tele" :
+			    job.f->sensor == SENSOR_FRONT ? "Front" : "REAR_MAIN",
 			    job.isp->denoise, (double)(mach_absolute_time() - dbegan) * dtb.numer / dtb.denom / 1e6);
 		}
 	}
@@ -2135,8 +2136,9 @@ svq_denoise_strength(const struct hakios_camera_frame *f)
  * equals the wide sensor's at the gain-index thresholds of the REAR_MAIN table above
  * (36, 80, 140, 180, 220, 240, 256), found by linearly interpolating both calibration curves.
  * They therefore reuse the same 0.63..0.88 strengths for the same noise level.  The ultra-wide
- * uses its UltraWide (OV50M) curve and the telephoto its Tele2 (S5KGN8) curve.  The front
- * camera has no AINR noise model in the phone's configuration and is left out for now.
+ * uses its UltraWide (OV50M) curve and the telephoto its Tele2 (S5KGN8) curve.  HyperOS has
+ * no separate front-camera AINR model; the front is also an OV50M, so it uses the UltraWide
+ * OV50M curve as the available fallback (and is marked Front in the still log).
  */
 static float
 hyperos_denoise_strength(const struct hakios_camera_frame *f)
@@ -2156,7 +2158,7 @@ hyperos_denoise_strength(const struct hakios_camera_frame *f)
 	if (f->sensor == SENSOR_WIDE) {
 		return svq_denoise_strength(f);
 	}
-	if (f->sensor == SENSOR_ULTRA) {
+	if (f->sensor == SENSOR_ULTRA || f->sensor == SENSOR_FRONT) {
 		table = ultra;
 		n = sizeof(ultra) / sizeof(ultra[0]);
 	} else if (f->sensor == SENSOR_TELE) {
