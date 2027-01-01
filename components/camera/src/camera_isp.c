@@ -28,6 +28,7 @@ isp_init(struct isp *isp)
 	memset(isp, 0, sizeof(*isp));
 	isp->wb[0] = isp->wb[1] = isp->wb[2] = 1;
 	isp->digital = 1;
+	isp->digital_max = 4;
 	isp->zoom = 1;
 	for (int i = 0; i < 3; i++) {
 		isp->ccm[i][i] = 1;
@@ -239,7 +240,8 @@ isp_measure(const struct isp *isp, const struct hakios_camera_frame *f, const ui
 /*
  * Green's mean towards 15 % of white, unless that would put 1 % of the picture into white. The
  * exposure, longest first: the frame's lines at the shortest frame, then gain to 16x, then frames up
- * to max_frame_lines, then gain to the most; beyond that, digital gain (up to 4x).
+ * to max_frame_lines, then gain to the most; beyond that, digital gain (up to isp->digital_max, 4x
+ * except the telephoto's 22.5x).
  */
 bool
 isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_stats *s, struct hakios_camera_command *c)
@@ -259,7 +261,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
 	uint32_t lines, gain, frame_lines = 0;
 	uint32_t gain_max = f->gain_max;
-	double digital = 1;
+	double digital = 1, digital_max = isp->digital_max > 0 ? isp->digital_max : 4;
 	bool lock_adjust = false;
 
 	/* (HyperOS AEC_EVConfig: ev_ctrl_min -4 .. ev_ctrl_max +4; iOS sends the bias as Q8.8 EV) */
@@ -418,7 +420,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		if (gain > gain_max) {
 			/* (popsicle: the wide's gain is fixed -- the rest is the picture's own, digital) */
 			digital = want / ((double)lines * gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
+			digital = digital > digital_max ? digital_max : digital;
 			gain = gain_max;
 		}
 	} else {
@@ -429,7 +431,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 
 		if (g > (double)gain_max / f->gain_unity) {
 			digital = g / ((double)gain_max / f->gain_unity);
-			digital = digital > 4 ? 4 : digital;
+			digital = digital > digital_max ? digital_max : digital;
 			g = (double)gain_max / f->gain_unity;
 		}
 		gain = (uint32_t)(g * f->gain_unity);

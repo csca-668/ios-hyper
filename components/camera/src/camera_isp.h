@@ -76,6 +76,7 @@ struct isp {
 	float           wb_to[2];       /* what they are on their way to (red, blue) ... */
 	float           wb_neutral;     /* ... and how much of that is the nearly grey cells' (0 to 1) */
 	float           digital;        /* more gain, for what AE cannot reach with the sensor's */
+	float           digital_max;    /* the most of it AE may ask for (4x, 22.5x on the telephoto) */
 	float           exposure_bias;  /* (EV from the capture stream's ExposureBias; 0 is the automatic target) */
 	bool            ae_locked;      /* (LockAENow: hold the base exposure until UnlockAENow) */
 	double          ae_lock_now;    /* (the exposure product when the lock began) */

@@ -3519,6 +3519,21 @@ worker(void *context)
 		isp.exposure_bias = s->exposure_bias;
 		isp.ae_locked = s->ae_locked;
 		isp.ae_max_gain = s->ae_max_gain;
+		/*
+		 * (2027-01-01) HyperOS's telephoto AEC arrangement (mode 1, the base photo mode) allows a
+		 * total exposure gain of 360x; the sensor's analog ceiling here is 16x, so the telephoto may
+		 * ask AE for up to 22.5x digital gain after that.  The other three sensors already reach
+		 * about 256x with their 62-64x analog ceiling and the existing 4x digital cap.
+		 */
+		isp.digital_max = f->sensor == SENSOR_TELE ? 22.5f : 4.0f;
+		if (f->sensor == SENSOR_TELE) {
+			static bool said_tele_digital;
+
+			if (!said_tele_digital) {
+				said_tele_digital = true;
+				say("ae: the telephoto's digital gain may reach 22.5x (16x analog x 22.5 = HyperOS's 360x)");
+			}
+		}
 		isp.chroma_nr = s->chroma_nr;
 		isp.temporal_nr = s->temporal_nr;
 		isp.meter_center = s->meter_center;
