@@ -107,6 +107,7 @@ struct isp {
 	unsigned        ae_frames;      /* frames since the sensor started: the first few are still settling */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
 	uint32_t        fps_max;                /* the stream's maximum frame rate (0: no frame-interval limit) */
+	double          ae_handoff_ns;          /* equivalent exposure of the previous lens for the first AE command (0: none) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 

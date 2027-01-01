@@ -4372,7 +4372,9 @@ sensor_stream(const struct sensor *s)
 	uint64_t t0 = mach_absolute_time(), tick, next_sec, next_export, last_change, last_done = 0, interval_sum = 0;
 	struct ae_state ae = { cur->vts, cur->exp, cur->gain };  /* the table's own starting values */
 	int writing = -1;
-	uint32_t line_ns = 33333333u / cur->vts, intervals = 0;  /* 30 fps until measured */
+	/* (the wide's table vts is now its 60 fps frame 3300: its 30 fps baseline is the 6600-line frame) */
+	uint32_t ref_vts = cur == &links[2] ? cur->vts * 2u : cur->vts;
+	uint32_t line_ns = 33333333u / ref_vts, intervals = 0;  /* 30 fps until measured */
 	bool ois = cur == &links[2];	/* the wide camera's AK7323 OIS manager */
 
 	(void)PE_parse_boot_argn("cam8_secs", &secs, sizeof(secs));

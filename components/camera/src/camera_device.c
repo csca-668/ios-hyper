@@ -727,6 +727,28 @@ alt_name(uint32_t alt)
 }
 #endif
 
+/*
+ * How much more exposure a lens needs than the wide for the same light.  The rear sensors differ
+ * in pixel sensitivity and readout: at the same office light the wide settles near 80 ms of
+ * equivalent exposure (lines x gain), the ultra wide near 238 ms and the telephoto near 189 ms.
+ * Carrying a wide frame's raw exposure to the ultra wide left it three times too dark, and the
+ * reverse left the wide three times too bright, so convert with these ratios before seeding.
+ * A lens without a measured ratio uses the previous lens's exposure unchanged.
+ */
+static double
+ae_sensor_sensitivity(uint32_t sensor)
+{
+	switch (sensor) {
+	case SENSOR_ULTRA:
+		return 3.0;
+	case SENSOR_TELE:
+		return 2.4;
+	default:
+		return 1.0;
+	}
+}
+
+
 /* (12-03) the sensor a stream shows now: the camera's, or the ultra wide for a back camera zoomed out past the wide's frame */
 static uint32_t
 stream_sensor(const struct stream *s, const struct hakios_camera_frame *head)
@@ -3490,6 +3512,8 @@ worker(void *context)
 	unsigned frame_interval_count = 0;
 	uint64_t head_read_ticks = 0, data_read_ticks = 0;
 	unsigned head_read_count = 0, data_read_count = 0;
+	double last_ae_ns = 0.0;
+	unsigned sensor_frames = 0;
 	struct af af = { .wait_override = 0 };
 	struct focus_cmdid_echo cmd_echo = { 0 };
 	int device = open(HAKIOS_CAMERA_DEVICE, O_RDWR), failures = 0;
@@ -3722,12 +3746,16 @@ worker(void *context)
 		const bool nv12 = frame_is_nv12(f);
 
 		if (f->sensor != tuned_for) {
+			uint32_t previous_sensor = tuned_for;
+
 			tuned_for = f->sensor;
 			load_tuning(&isp, f);
 			/*
 			 * (12-03: another sensor -- the ultra wide and back -- its lens where the kernel puts it, the search anew)
 			 * AWB and AE state are per sensor too: carrying the last lens's gains, reference light, digital gain or
 			 * AE wait count across a switch gave the new lens the old lens's colour and exposure for the first second.
+			 * The equivalent exposure is still handed to the new lens as the seed of its first AE command so its
+			 * dark-scene kernel defaults do not flash; the adaptive AE starts afresh from there.
 			 */
 			isp.wb[0] = isp.wb[1] = isp.wb[2] = 1;
 			isp.wb_started = false;
@@ -3752,6 +3780,14 @@ worker(void *context)
 			last_frame_time = 0;
 			frame_interval_sum = 0;
 			frame_interval_count = 0;
+			isp.ae_handoff_ns = last_ae_ns * ae_sensor_sensitivity(f->sensor) /
+			    ae_sensor_sensitivity(previous_sensor);
+			if (last_ae_ns > 0.0) {
+				say("ae: lens handoff %.2f ms from sensor %u to %u, equivalent %.2f ms",
+				    last_ae_ns / 1e6, previous_sensor, f->sensor, isp.ae_handoff_ns / 1e6);
+			}
+			last_ae_ns = 0.0;
+			sensor_frames = 0;
 		}
 		/*
 		 * The tuning is loaded before measuring now.  Otherwise the first frame's AWB used the
@@ -3821,6 +3857,15 @@ worker(void *context)
 		isp.denoise = !nv12 && s->chroma_nr ? hyperos_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));
+		}
+		if (f->line_ns > 0 && f->gain_unity > 0) {
+			last_ae_ns = (double)f->exposure_lines * f->line_ns * f->gain / f->gain_unity * isp.digital;
+		}
+		sensor_frames++;
+		if (sensor_frames <= 6) {
+			say("ae: sensor %u frame %u: exposure %.2f ms, gain %.2fx, levels %.0f %.0f %.0f", f->sensor, sensor_frames,
+			    f->exposure_lines * (double)f->line_ns / 1e6, (double)f->gain / f->gain_unity,
+			    st.mean[0], st.mean[1], st.mean[2]);
 		}
 		if (s->af_now) {
 			s->af_now = false;

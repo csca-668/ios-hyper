@@ -259,12 +259,17 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
 	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
 	/*
-	 * The stream's maximum frame rate sets the frame's length in lines.  A 60 fps stream must stay at
-	 * 3300 lines even in low light (gain and digital gain instead); a 30 fps one is held at 6600 but
-	 * may stretch towards the sensor's 7940 for a long exposure.
+	 * The stream's maximum frame rate sets the frame's length in lines.  At 60 fps the wide sensor's
+	 * shortest frame is 3300 lines: pin that length instead of recalculating it from the kernel's
+	 * line_ns every frame.  The kernel measures line_ns = frame interval / current VTS, so a change
+	 * of VTS makes the next line_ns (and the next VTS) wrong for eight frames; at 60 fps that fed
+	 * back into the frame length and exposure lines, and the AE brightness swung by more than 3x.
+	 * A 30 fps stream keeps its measured 6600 lines and may stretch towards the sensor's 7940.
 	 */
 	uint32_t fps_lines = 0;
-	if (isp->fps_max > 0 && f->line_ns > 0) {
+	if (isp->fps_max >= 50) {
+		fps_lines = f->frame_lines_min;
+	} else if (isp->fps_max > 0 && f->line_ns > 0) {
 		double at_fps = 1e9 / ((double)isp->fps_max * f->line_ns);
 		uint32_t lines_at_fps = (uint32_t)(at_fps + 0.999);
 
@@ -276,7 +281,9 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	if (fps_lines && isp->fps_max >= 50 && longest > fps_lines) {
 		longest = fps_lines;
 	}
-	uint32_t keep_lines = f->frame_lines > fps_lines ? f->frame_lines : fps_lines;
+	/* (at 60 fps the hold and lock paths must keep the sensor at the 60 fps frame length too) */
+	uint32_t keep_lines = fps_lines && isp->fps_max >= 50 ? fps_lines :
+	    (f->frame_lines > fps_lines ? f->frame_lines : fps_lines);
 	uint32_t lines, gain, frame_lines = fps_lines;
 	uint32_t gain_max = f->gain_max;
 	double digital = 1, digital_max = isp->digital_max > 0 ? isp->digital_max : 4;
@@ -296,40 +303,72 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	/*
 	 * The sensor's first frames after it starts (or after a lens switch) are not the scene: on
 	 * the wide they read 2-4/1023 for four frames, then the real scene.  On the very first frame
-	 * take AE over with a command that keeps the current exposure but caps gain at 16x; the kernel
-	 * can start the wide at 62x and would otherwise drive it there while the warm-up frames arrive.
-	 * Only after those frames is the scene measured and exposed normally.
+	 * take AE over with a seed command; the kernel's own start values can sit at the wide's 62x
+	 * maximum (33.2 ms, 60.9x), which the real scene would then show overexposed for several
+	 * frames while AE settles.  A lens switch carries the last frame's equivalent exposure as the
+	 * seed; without one, cap the kernel's start at 16x.  Only after the five warm-up frames is the
+	 * scene measured and exposed normally.
 	 */
 	if (isp->ae_frames < AE_WARMUP) {
 		if (isp->ae_frames == 0) {
-			uint32_t gain = f->gain;
+			uint32_t cmd_lines = f->exposure_lines;
+			uint32_t cmd_gain = f->gain;
 			uint32_t gain_16x = f->gain_unity <= UINT32_MAX / 16 ? f->gain_unity * 16 : UINT32_MAX;
+			bool seeded = false;
 
-			/*
-			 * The kernel hands over with its own start value, which can sit at the wide's 62x
-			 * maximum (33.2 ms, 60.9x, mean 4 on the first frame here, then a badly overexposed
-			 * scene for the next frames).  Start at the 16x analog ceiling this AE already uses
-			 * for normal operation instead; warm-up then measures the settled scene and can
-			 * raise to the sensor's true maximum if it is dark.
-			 */
-			if (gain > gain_16x) {
-				gain = gain_16x;
+			if (isp->ae_handoff_ns > 0.0 && f->line_ns > 0 && f->gain_unity > 0 && gain_max > 0) {
+				double equiv = isp->ae_handoff_ns / (double)f->line_ns;  /* lines x gain / gain_unity */
+				uint32_t cap = keep_lines > f->margin ? keep_lines - f->margin : 8;
+
+				if (equiv > 0.0) {
+					if (equiv <= cap) {
+						cmd_lines = (uint32_t)(equiv + 0.5);
+						if (cmd_lines < 8) {
+							cmd_lines = 8;
+						}
+						cmd_gain = f->gain_unity;
+					} else {
+						double g = equiv / cap * f->gain_unity;
+
+						cmd_lines = cap;
+						if (g > gain_max) {
+							double l = equiv / ((double)gain_max / f->gain_unity);
+
+							g = gain_max;
+							cmd_lines = l > cap ? cap : (uint32_t)(l + 0.5);
+							if (cmd_lines < 8) {
+								cmd_lines = 8;
+							}
+						}
+						if (g < f->gain_unity) {
+							g = f->gain_unity;
+						}
+						cmd_gain = (uint32_t)g;
+					}
+					seeded = true;
+				}
 			}
-			if (gain < f->gain_unity) {
-				gain = f->gain_unity;
+			if (!seeded) {
+				if (cmd_gain > gain_16x) {
+					cmd_gain = gain_16x;
+				}
+				if (cmd_gain < f->gain_unity) {
+					cmd_gain = f->gain_unity;
+				}
 			}
 			isp->ae_frames = 1;
 			isp->digital = 1;
-			isp->asked_lines = f->exposure_lines;
-			isp->asked_gain = gain;
-			isp->asked_frame_lines = f->frame_lines;
+			isp->asked_lines = cmd_lines;
+			isp->asked_gain = cmd_gain;
+			isp->asked_frame_lines = keep_lines;
 			isp->asked = true;
 			isp->asked_wait = 0;
 			memset(c, 0, sizeof(*c));
 			c->command = HAKIOS_CAMERA_EXPOSURE;
-			c->a = f->exposure_lines;
-			c->b = gain;
+			c->a = cmd_lines;
+			c->b = cmd_gain;
 			c->c = keep_lines;
+			isp->ae_handoff_ns = 0.0;
 			return true;
 		}
 		isp->ae_frames++;
@@ -384,8 +423,21 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 		isp->ae_lock_prev = false;
 	}
 	if (!lock_adjust) {
-		if (isp->asked && (f->exposure_lines != isp->asked_lines || f->gain != isp->asked_gain) && ++isp->asked_wait < 15) {
-			return false;               /* (the last change not in the frames yet; after 15 frames: changed by the kernel, AE on) */
+		/*
+		 * Wait for the command in the frames, not for an exact match: the kernel rounds gain and
+		 * clamps lines to the frame, so a perfectly applied handoff seed rarely compares equal to
+		 * the requested integers.  Exact comparison left AE waiting its full 15-frame guard after
+		 * every seed and visible for half a second before the correction could start.
+		 */
+		if (isp->asked) {
+			double lines_off = fabs((double)f->exposure_lines - isp->asked_lines);
+			double gain_off = fabs((double)f->gain - isp->asked_gain);
+			bool applied = lines_off <= fmax(4.0, 0.01 * isp->asked_lines) &&
+			    gain_off <= fmax(1.0, 0.03 * isp->asked_gain);
+
+			if (!applied && ++isp->asked_wait < 15) {
+				return false;
+			}
 		}
 		isp->asked_wait = 0;
 		/* (the measured levels are the sensor's: digital gain is applied to the picture only) */
@@ -419,7 +471,11 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 			}
 			return false;
 		}
-		want = now * pow(ratio, 0.7);
+		/*
+		 * At 60 fps the exposure is at its frame-length limit and the analog gain is high; a softer
+		 * correction keeps the gain from swinging around the target while the new exposure settles.
+		 */
+		want = now * pow(ratio, isp->fps_max >= 50 ? 0.45 : 0.7);
 	}
 	if (want <= fast) {
 		/*
