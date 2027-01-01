@@ -1633,7 +1633,8 @@ static const struct cam_link links[] = {
 	   * now held at 0x1e6e (unity = most): ~60x the start, the picture overexposed in daylight (owner 12-03). Unity 0x0080,
 	   * most 0x1f00.
 	   */
-	  { 0x0f, 0x38, 0 }, "L3I_E0", 4096, 2304, 0, AE_SC, 0x3107, 0xb77d, 7940, 7940 /* cam8c1: stalled at 23820 */, 7904, 0x1e6e, 0x0080, 0x1f00, 36, "STX9500U", 0,
+	  /* (2027-01-01) vts 6600: 30 fps preview as HyperOS (was 7940, 25 fps); vts_max stays 7940 */
+	  { 0x0f, 0x38, 0 }, "L3I_E0", 4096, 2304, 0, AE_SC, 0x3107, 0xb77d, 6600, 7940 /* cam8c1: stalled at 23820 */, 7904, 0x1e6e, 0x0080, 0x1f00, 36, "STX9500U", 0,
 	  stx9500u_wide_43, sizeof(stx9500u_wide_43) },
 	{ "tele S5KGN8", &sensors[3], s5kgn8_tele_init, sizeof(s5kgn8_tele_init), 4, 0, 1, 3, 32, 0x210, 0x2a,
 	  { 0x1c, 0x5c, 0 }, "L3I_E0", 4096, 2304, 3 /* BGGR (cam8c4 10:24, tentative) */, AE_SMIA, 0x0000, 0x08e8, 9233, 27699, 5548, 0xe1, 0x20, 0x200, 16, "S5KGN8", 0,

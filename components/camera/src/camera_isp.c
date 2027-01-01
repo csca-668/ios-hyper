@@ -253,9 +253,9 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	double bright = s->bright * isp->digital;
 	uint32_t fast = f->frame_lines_min - f->margin;
 	/*
-	 * The sensor's own longest frame, not twice its shortest: the wide sensor's is fixed
-	 * (frame_lines_min == frame_lines_max, 40 ms at 25 fps).  Asking for more is clamped by the
-	 * kernel, so the frame never matches what AE asked for and every step waits 15 frames.
+	 * The sensor's own longest frame, not twice its shortest: the wide sensor's now ranges from
+	 * 6600 lines (30 fps, 33 ms) to 7940 lines (40 ms); it was fixed at 7940 before.  Asking for more
+	 * is clamped by the kernel, so the frame never matches what AE asked for and every step waits 15 frames.
 	 */
 	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
 	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
