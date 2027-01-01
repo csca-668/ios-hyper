@@ -2689,6 +2689,24 @@ static struct {
 	uint8_t         ois_a[72], ois_b[180];  /* the chip's 0x1aa0 .. 0x1ae7 and 0x19ec .. 0x1a9f */
 } tele_cal;
 
+/*
+ * (2027-01-01) The EEPROM AF calibration of every module: its focus points, each a chart distance
+ * (mm) with the actuator DAC that focuses there, farthest first.  The front module has three
+ * points (15 cm, 2 m, 82 m); the other three have two.  These are the factory points the focus
+ * position mapping and the ToF pre-position use; userland reads them as hw.sensors.focus_cal.
+ */
+struct lens_af_cal {
+	bool            ok;
+	uint8_t         addr;
+	unsigned        points;
+	uint32_t        far_dac, near_dac;
+	uint32_t        far_mm, near_mm;
+	uint32_t        dist_mm[6];
+	uint32_t        dac[6];
+};
+static struct lens_af_cal lens_cal[4];
+
+
 static uint8_t
 lens_address(void)
 {
@@ -2907,6 +2925,17 @@ tele_cal_read(void)
 		    all_the_same(tele_cal.ois_a, sizeof(tele_cal.ois_a)) || all_the_same(tele_cal.ois_b, sizeof(tele_cal.ois_b))) {
 			continue;
 		}
+		lens_cal[3].ok = true;
+		lens_cal[3].addr = a;
+		lens_cal[3].points = 2;
+		lens_cal[3].far_dac = tele_cal.far_dac;
+		lens_cal[3].near_dac = tele_cal.near_dac;
+		lens_cal[3].far_mm = tele_cal.far_mm;
+		lens_cal[3].near_mm = tele_cal.near_mm;
+		lens_cal[3].dist_mm[0] = tele_cal.far_mm;
+		lens_cal[3].dist_mm[1] = tele_cal.near_mm;
+		lens_cal[3].dac[0] = tele_cal.far_dac;
+		lens_cal[3].dac[1] = tele_cal.near_dac;
 		tele_cal.ok = true;
 		say("lens: tele: calibration from the EEPROM at 0x%02x: DAC %u far (%u mm), %u near (%u mm)\n",
 		    a, tele_cal.far_dac, tele_cal.far_mm, tele_cal.near_dac, tele_cal.near_mm);
@@ -2924,19 +2953,11 @@ tele_cal_read(void)
  * The data is read at lens start (before the stream), never while frames are flowing: the read of
  * the AF block is a few tens of bytes, so it does not delay the start.
  */
-struct lens_af_cal {
-	bool            ok;
-	uint8_t         addr;
-	uint32_t        far_dac, near_dac;
-	uint32_t        far_mm, near_mm;
-};
-static struct lens_af_cal lens_cal[4];
-
 static bool
 lens_af_parse(const uint8_t p[29], uint32_t max_dac, unsigned *points, uint32_t *far_dac,
-    uint32_t *near_dac, uint32_t *far_mm, uint32_t *near_mm)
+    uint32_t *near_dac, uint32_t *far_mm, uint32_t *near_mm, uint32_t *dist_mm, uint32_t *dacs)
 {
-	uint32_t sum = 0, c[8], d[8], f, n;
+	uint32_t sum = 0, c[6], d[6], n;
 
 	if (p[0] != 1) {
 		return false;
@@ -2959,36 +2980,47 @@ lens_af_parse(const uint8_t p[29], uint32_t max_dac, unsigned *points, uint32_t 
 		}
 		/* further chart = smaller DAC; the points must be ordered by dioptres */
 		for (unsigned j = 0; j < i; j++) {
-			if ((c[i] > c[j]) != (d[i] < d[j])) {
+			if (c[i] == c[j] || (c[i] > c[j]) != (d[i] < d[j])) {
 				return false;
 			}
 		}
 	}
-	f = 0;
-	for (unsigned i = 1; i < n; i++) {
-		if (c[i] > c[f]) {
-			f = i;
+	/*
+	 * Farthest first: the EEPROM lists the front module's points from near to far, and the
+	 * focus positions and the ToF interpolation both expect far .. near.  Sort the points
+	 * (with their DACs) here so that every module comes out in the same order.
+	 */
+	for (unsigned i = 0; i < n; i++) {
+		for (unsigned j = i + 1; j < n; j++) {
+			if (c[j] > c[i]) {
+				uint32_t t = c[i];
+
+				c[i] = c[j];
+				c[j] = t;
+				t = d[i];
+				d[i] = d[j];
+				d[j] = t;
+			}
 		}
 	}
-	unsigned near_i = 0;
-	for (unsigned i = 1; i < n; i++) {
-		if (c[i] < c[near_i]) {
-			near_i = i;
-		}
-	}
-	if (c[f] == c[near_i] || c[f] < 50 || c[near_i] < 2) {
+	if (c[0] < 50 || c[n - 1] < 2) {
 		return false;
 	}
-	if (d[near_i] <= d[f] || d[near_i] - d[f] < 20) {
+	if (d[n - 1] <= d[0] || d[n - 1] - d[0] < 20) {
 		return false;
 	}
 	*points = n;
-	*far_mm = c[f] * 10u;
-	*near_mm = c[near_i] * 10u;
-	*far_dac = d[f];
-	*near_dac = d[near_i];
+	*far_mm = c[0] * 10u;
+	*near_mm = c[n - 1] * 10u;
+	*far_dac = d[0];
+	*near_dac = d[n - 1];
+	for (unsigned i = 0; i < n; i++) {
+		dist_mm[i] = c[i] * 10u;
+		dacs[i] = d[i];
+	}
 	return true;
 }
+
 
 static bool
 lens_cal_read(void)
@@ -3000,7 +3032,7 @@ lens_cal_read(void)
 	bool said_bad = false;
 
 	if (cur == &links[3]) {
-		return tele_cal.ok;
+		return lens_cal[3].ok;
 	}
 	idx = (unsigned)(cur - links);
 	if (idx >= 4) {
@@ -3019,9 +3051,11 @@ lens_cal_read(void)
 		unsigned points = 0;
 
 		if (lens_af_parse(p, max_dac, &points, &lens_cal[idx].far_dac, &lens_cal[idx].near_dac,
-		    &lens_cal[idx].far_mm, &lens_cal[idx].near_mm)) {
+		    &lens_cal[idx].far_mm, &lens_cal[idx].near_mm, lens_cal[idx].dist_mm,
+		    lens_cal[idx].dac)) {
 			lens_cal[idx].ok = true;
 			lens_cal[idx].addr = a;
+			lens_cal[idx].points = points;
 			say("lens: %s: AF calibration from the EEPROM at 0x%02x (%u points): far %u cm (DAC %u), near %u cm (DAC %u)\n",
 			    cur->name, a, points, lens_cal[idx].far_mm / 10u, lens_cal[idx].far_dac,
 			    lens_cal[idx].near_mm / 10u, lens_cal[idx].near_dac);
@@ -3043,6 +3077,7 @@ lens_cal_read(void)
 	say("lens: %s: no AF calibration in an EEPROM: the built-in focus range stays\n", cur->name);
 	return false;
 }
+
 
 /*
  * (12-30) the GN8's two focus points, for the ToF pre-position: { far chart distance (mm), near chart
@@ -3066,6 +3101,117 @@ tele_cal_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw_sensors, OID_AUTO, tele_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
     0, tele_cal_sysctl, "A", "the telephoto's focus calibration: far chart distance (mm), near chart distance (mm), "
     "far DAC, near DAC");
+
+/*
+ * (2027-01-01) hw.sensors.focus_cal: the streaming lens's EEPROM AF calibration, one line of decimal
+ * numbers: "<sensor> <points> <chartDistanceMM> <DAC> ...", the farthest point first.  The camera
+ * userland turns a ToF range into a focus position with the same 1/distance interpolation over
+ * these points that the DAC mapping uses (tof_position()), and checks the sensor number against
+ * the frame's.  The front module's third point (82 m) is part of the list it reports; the front
+ * has no ToF, so it is informational there.
+ */
+static int
+focus_cal_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	static char text[192];
+	unsigned idx;
+	int n;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return ENOENT;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_cal[idx].ok || lens_cal[idx].points < 2) {
+		return ENOENT;
+	}
+	n = snprintf(text, sizeof(text), "%u %u", cur->ios, lens_cal[idx].points);
+	for (unsigned i = 0; i < lens_cal[idx].points; i++) {
+		if (n < 0 || n >= (int)sizeof(text)) {
+			return EOVERFLOW;
+		}
+		n += snprintf(text + n, sizeof(text) - (size_t)n, " %u %u", lens_cal[idx].dist_mm[i],
+		    lens_cal[idx].dac[i]);
+	}
+	if (n < 0 || n >= (int)sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (unsigned)n + 1);
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, focus_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, focus_cal_sysctl, "A", "the streaming lens's EEPROM AF calibration: sensor, point count, then each point's "
+    "chart distance (mm) and DAC, farthest first");
+
+/* the DAC at which `mm` focuses, by 1/distance interpolation over the EEPROM points (clamped to the ends) */
+static bool
+lens_cal_dac_at(unsigned idx, uint32_t mm, uint32_t *dac_out)
+{
+	const struct lens_af_cal *c = &lens_cal[idx];
+	uint64_t d;
+
+	if (!c->ok || c->points < 2 || mm == 0) {
+		return false;
+	}
+	d = 1000000ull / mm;
+	if (d <= 1000000ull / c->dist_mm[0]) {
+		*dac_out = c->dac[0];
+		return true;
+	}
+	if (d >= 1000000ull / c->dist_mm[c->points - 1]) {
+		*dac_out = c->dac[c->points - 1];
+		return true;
+	}
+	for (unsigned i = 0; i + 1 < c->points; i++) {
+		uint64_t da = 1000000ull / c->dist_mm[i];
+		uint64_t db = 1000000ull / c->dist_mm[i + 1];
+
+		if (d <= db) {
+			*dac_out = (uint32_t)(c->dac[i] +
+			    ((uint64_t)(c->dac[i + 1] - c->dac[i]) * (d - da)) / (db - da));
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The initial focus position: userland's position 0..768 runs linearly over the DAC range far .. near
+ * (the same mapping the focus moves use).  The EEPROM calibration gives the position of a typical
+ * subject for each module: 60 cm for the front camera and 1 m for the wide and ultra-wide modules,
+ * 1.5 m for the telephoto.  Without calibration the old fixed 350 remains.
+ */
+static uint32_t
+lens_default_start(void)
+{
+	unsigned idx;
+	uint32_t mm, dac, range;
+
+	if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+		return LENS_START;
+	}
+	idx = (unsigned)(cur - links);
+	if (!lens_cal[idx].ok || lens_cal[idx].near_dac <= lens_cal[idx].far_dac) {
+		return LENS_START;
+	}
+	mm = idx == 0 ? 600u : idx == 1 ? 1000u : idx == 2 ? 1000u : 1500u;
+	if (!lens_cal_dac_at(idx, mm, &dac)) {
+		return LENS_START;
+	}
+	if (dac <= lens_cal[idx].far_dac) {
+		return 16u;
+	}
+	if (dac >= lens_cal[idx].near_dac) {
+		return 768u;
+	}
+	range = lens_cal[idx].near_dac - lens_cal[idx].far_dac;
+	{
+		uint64_t pos = ((uint64_t)(dac - lens_cal[idx].far_dac) * 768u + range / 2) / range;
+
+		return pos < 16u ? 16u : pos > 768u ? 768u : (uint32_t)pos;
+	}
+}
+
 
 /*
  * (2027-01-01) The four modules' per-unit lens shading calibration, read once per boot when their lens starts.
@@ -3978,6 +4124,9 @@ lens_start(uint32_t pos)
 	/* (the AF calibration block of front/ultra/wide; the telephoto reads its own together with OIS) */
 	(void)lens_cal_read();
 	(void)lens_lsc_read();
+	if (pos == LENS_START) {
+		pos = lens_default_start();
+	}
 	to = lens_code_at(pos);
 	if (cur == &links[0] || cur == &links[1]) {
 		if (!pd9302ab_start(pos)) {
@@ -3997,6 +4146,9 @@ lens_start(uint32_t pos)
 		}
 		if (!tele_cal_read()) {
 			return;
+		}
+		if (pos == LENS_START) {
+			pos = lens_default_start();
 		}
 		dac = tele_lens_dac(pos);
 		ok = tele_ois_init();

@@ -1995,6 +1995,8 @@ enum { AF_WATCH, AF_STEADY, AF_TOF_MOVE, AF_CLIMB, AF_SWEEP, AF_FINE_SEARCH, AF_
  * so the lens may refine within this many positions of the prediction.  On a flat wall the
  * image contrast is noise; without this limit a full coarse climb carried 1 m from 222 to 310. */
 #define AF_TOF_LOCAL     40
+/* (2027-01-01) wide/ultra: the ToF position is refined locally by +-48 (4 steps of AF_FINE) */
+#define AF_TOF_LOCAL_WIDE 48
 /* already within TOF_POS_DEADBAND: the image may only fine-tune +-12 around the current position */
 #define AF_TOF_NEAR      12
 
@@ -2124,24 +2126,28 @@ af_read_tune(struct af *af)
 
 
 /*
- * (12-30) The telephoto's starting position from the VL53L1 ToF's single-point range.  The GN8 EEPROM
- * stores two factory points, each a ChiAFLensData::chartDistanceCM (cm) and its DAC; the kernel's
- * hw.sensors.tele_cal multiplies them by ten and gives mm (the ToF's unit).  The lens focuses by dioptres, so
- * interpolate in 1/distance.  Userland position 0 is the far calibration point and AF_FAR the near one
- * (the same endpoints camera_sm8850.c's tele_lens_dac() maps to DAC).  This is only a starting point:
- * the single-point ToF has its own FOV, not the telephoto's, so the image climb and fine scan refine it.
- * Both sysctls are read-only, and a missing one (no ToF stream or no calibrated GN8) leaves the old
- * contrast search to do the whole job.
+ * (2027-01-01) Every rear camera's starting position from the VL53L1 ToF's single-point range.  The
+ * EEPROM stores each module's focus points as a chart distance (cm) with the DAC that focuses
+ * there; the kernel's hw.sensors.focus_cal gives the streaming lens's points in mm, farthest first.
+ * A lens focuses by dioptres (1/distance), so interpolate the target DAC in 1/distance between the
+ * two calibration points that surround the ToF range, then map the DAC onto the userland position
+ * 0 (far) .. AF_FAR (near) linearly (camera_sm8850.c's lens_code_at/pd9302ab_dac/tele_lens_dac do
+ * the reverse).  The front camera has no ToF; its module's hw.sensors.focus_cal is never used here.
+ * The single-point ToF has its own FOV, so this is only a starting point: the image climb (or the
+ * local fine scan when it is close) refines it.  A missing sysctl or an uncalibrated lens leaves
+ * the old contrast search to do the whole job.
  */
 static int
-tof_tele_position(uint32_t *tof_mm, unsigned *tof_range_status, unsigned *tof_seq, uint32_t force_mm)
+tof_position(unsigned sensor, uint32_t *tof_mm, unsigned *tof_range_status, unsigned *tof_seq, uint32_t force_mm)
 {
-	char text[384], cal[96];
+	char text[384], cal[256], *p, *e;
 	size_t n = sizeof(text), cn = sizeof(cal);
 	int mm = -1, pos;
 	unsigned range_status = 0xff, seq = 0;
-	uint32_t far_mm, near_mm, far_dac, near_dac;
-	float dioptre, far_dioptre, near_dioptre, t;
+	unsigned long vals[2 + 12];
+	unsigned nv = 0, count, i;
+	uint32_t dist_mm[6], dac[6];
+	float dioptre, d0, dn, t;
 	bool injected = force_mm != 0;
 
 	if (tof_mm != NULL) {
@@ -2181,19 +2187,73 @@ tof_tele_position(uint32_t *tof_mm, unsigned *tof_range_status, unsigned *tof_se
 		}
 		return -1;
 	}
-	if (sysctlbyname("hw.sensors.tele_cal", cal, &cn, NULL, 0) != 0) {
-		say("focus: hw.sensors.tele_cal read failed: %s", strerror(errno));
+	if (sysctlbyname("hw.sensors.focus_cal", cal, &cn, NULL, 0) != 0) {
+		say("focus: hw.sensors.focus_cal read failed: %s", strerror(errno));
 		return -1;
 	}
-	if (sscanf(cal, "%u %u %u %u", &far_mm, &near_mm, &far_dac, &near_dac) != 4 ||
-	    near_mm == 0 || far_mm <= near_mm || near_dac <= far_dac) {
-		say("focus: hw.sensors.tele_cal malformed: %.80s", cal);
+	if (cn == 0 || cn >= sizeof(cal)) {
+		say("focus: hw.sensors.focus_cal has an unexpected length %zu", cn);
 		return -1;
 	}
-	dioptre = 1.0f / (float)mm;
-	far_dioptre = 1.0f / (float)far_mm;
-	near_dioptre = 1.0f / (float)near_mm;
-	t = (dioptre - far_dioptre) / (near_dioptre - far_dioptre);
+	cal[cn] = '\0';
+	p = cal;
+	while (*p != '\0' && nv < sizeof(vals) / sizeof(vals[0])) {
+		unsigned long v;
+
+		while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+			p++;
+		}
+		if (*p == '\0') {
+			break;
+		}
+		errno = 0;
+		v = strtoul(p, &e, 10);
+		if (e == p || errno != 0) {
+			break;
+		}
+		vals[nv++] = v;
+		p = e;
+	}
+	if (nv < 4) {
+		say("focus: hw.sensors.focus_cal malformed: %.120s", cal);
+		return -1;
+	}
+	if (vals[0] != sensor) {
+		say("focus: hw.sensors.focus_cal is for sensor %lu, the frame's is %u", vals[0], sensor);
+		return -1;
+	}
+	count = (unsigned)vals[1];
+	if (count < 2 || count > 6 || nv < 2 + 2 * count) {
+		say("focus: hw.sensors.focus_cal malformed: %.120s", cal);
+		return -1;
+	}
+	for (i = 0; i < count; i++) {
+		dist_mm[i] = (uint32_t)vals[2 + 2 * i];
+		dac[i] = (uint32_t)vals[3 + 2 * i];
+		if (dist_mm[i] == 0 || (i > 0 && (dist_mm[i] >= dist_mm[i - 1] || dac[i] <= dac[i - 1]))) {
+			say("focus: hw.sensors.focus_cal is not far..near: %.120s", cal);
+			return -1;
+		}
+	}
+	dioptre = 1000.0f / (float)mm;
+	d0 = 1000.0f / (float)dist_mm[0];
+	dn = 1000.0f / (float)dist_mm[count - 1];
+	if (dioptre <= d0) {
+		t = 0.0f;
+	} else if (dioptre >= dn) {
+		t = 1.0f;
+	} else {
+		float da, db, dac_at;
+		unsigned seg = 0;
+
+		while (seg + 2 < count && dioptre > 1000.0f / (float)dist_mm[seg + 1]) {
+			seg++;
+		}
+		da = 1000.0f / (float)dist_mm[seg];
+		db = 1000.0f / (float)dist_mm[seg + 1];
+		dac_at = (float)dac[seg] + ((float)dac[seg + 1] - (float)dac[seg]) * (dioptre - da) / (db - da);
+		t = (dac_at - (float)dac[0]) / ((float)dac[count - 1] - (float)dac[0]);
+	}
 	if (t < 0.0f) {
 		t = 0.0f;
 	} else if (t > 1.0f) {
@@ -2237,8 +2297,10 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 {
 	float level, sharpness;
 	const bool tele = f->sensor == SENSOR_TELE;
-	const unsigned fine = tele ? (af->fine_final ? 2u : 8u) : (unsigned)AF_FINE;
-	const unsigned fine_radius = tele ? (af->fine_final ? 4u : (unsigned)AF_STEP / 2u) : (unsigned)(2 * AF_FINE);
+	const unsigned fine = tele ? (af->fine_final ? 2u : 8u) :
+	    af->fine_final ? (f->sensor == SENSOR_ULTRA ? 5u : 2u) : (unsigned)AF_FINE;
+	const unsigned fine_radius = tele ? (af->fine_final ? 4u : (unsigned)AF_STEP / 2u) :
+	    af->fine_final ? (f->sensor == SENSOR_ULTRA ? 10u : 4u) : (unsigned)(2 * AF_FINE);
 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
 
 	if (f->focus == HAKIOS_CAMERA_NO_FOCUS) {
@@ -2322,16 +2384,16 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, af->way > 0 ? AF_NEAR : AF_FAR);     /* (walked there a step at a time) */
 			return;
 		}
-		if (tele && !af->skip_tof) {
+		if (!af->skip_tof && f->sensor != SENSOR_FRONT) {
 			uint32_t tof_mm = 0;
 			unsigned tof_rs = 0xff, tof_seq = 0;
-			int tof_pos = tof_tele_position(&tof_mm, &tof_rs, &tof_seq, af->tof_override_mm);
+			int tof_pos = tof_position(f->sensor, &tof_mm, &tof_rs, &tof_seq, af->tof_override_mm);
 
 			if (tof_pos >= 0) {
 				int delta = tof_pos - (int)af->at;
 
 				if (delta > TOF_POS_DEADBAND || delta < -TOF_POS_DEADBAND) {
-					say("focus: ToF %u mm (range status %u, seq %u) -> tele position %d from %u",
+					say("focus: ToF %u mm (range status %u, seq %u) -> position %d from %u",
 					    tof_mm, tof_rs, tof_seq, tof_pos, af->at);
 					af->state = AF_TOF_MOVE;
 					af->best = af->start = (uint32_t)tof_pos;
@@ -2345,7 +2407,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 					return;
 				}
 				if (!af->tof_full) {
-					say("focus: ToF %u mm -> tele position %d, current %u (within %d); local fine refine +/-%d",
+					say("focus: ToF %u mm -> position %d, current %u (within %d); local fine refine +/-%d",
 					    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND, AF_TOF_NEAR);
 					af->state = AF_FINE_SEARCH;
 					af->best = af->start = af->at;
@@ -2355,7 +2417,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 					af_go(device, af, af->at > AF_TOF_NEAR + AF_NEAR ? af->at - AF_TOF_NEAR : AF_NEAR);
 					return;
 				}
-				say("focus: ToF %u mm -> tele position %d, current %u (within %d); full image AF refine (tof_full)",
+				say("focus: ToF %u mm -> position %d, current %u (within %d); full image AF refine (tof_full)",
 				    tof_mm, tof_pos, af->at, TOF_POS_DEADBAND);
 			} else if (tof_mm != 0) {
 				say("focus: ToF %u mm (range status %u) not used; climb as before", tof_mm, tof_rs);
@@ -2391,13 +2453,17 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, (uint32_t)((int)af->at + af->way * AF_STEP));
 			return;
 		}
-		af->state = AF_FINE_SEARCH;
-		af->best = af->start = af->at;
-		af->best_sharpness = sharpness;
-		af->fine_final = false;
-		af->fine_to = af->at + AF_TOF_LOCAL > AF_FAR ? AF_FAR : af->at + AF_TOF_LOCAL;
-		say("focus: ToF position %u reached; local image AF refine +/-%d", af->at, AF_TOF_LOCAL);
-		af_go(device, af, af->at > AF_TOF_LOCAL + AF_NEAR ? af->at - AF_TOF_LOCAL : AF_NEAR);
+		{
+			const unsigned local = tele ? (unsigned)AF_TOF_LOCAL : (unsigned)AF_TOF_LOCAL_WIDE;
+
+			af->state = AF_FINE_SEARCH;
+			af->best = af->start = af->at;
+			af->best_sharpness = sharpness;
+			af->fine_final = false;
+			af->fine_to = af->at + local > AF_FAR ? AF_FAR : af->at + local;
+			say("focus: ToF position %u reached; local image AF refine +/-%u", af->at, local);
+			af_go(device, af, af->at > local + AF_NEAR ? af->at - local : AF_NEAR);
+		}
 		return;
 	case AF_CLIMB: {
 		int next = (int)af->at + af->way * AF_STEP;
@@ -2430,9 +2496,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		if (tele) {
-			af->best_sharpness = -1;       /* (select afresh among the fine measurements) */
-		}
+		af->best_sharpness = -1;       /* (select afresh among the fine measurements) */
 		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
 		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
 		return;
@@ -2458,9 +2522,7 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			return;
 		}
 		af->state = AF_FINE_SEARCH;
-		if (tele) {
-			af->best_sharpness = -1;
-		}
+		af->best_sharpness = -1;
 		af->fine_to = af->best + fine_radius > AF_FAR ? AF_FAR : af->best + fine_radius;
 		af_go(device, af, af->best > fine_radius + AF_NEAR ? af->best - fine_radius : AF_NEAR);
 		return;
@@ -2478,18 +2540,28 @@ af_frame(int device, struct af *af, const struct hakios_camera_frame *f, const u
 			af_go(device, af, af->at + fine);
 			return;
 		}
-		if (tele && !af->fine_final) {
+		if (!af->fine_final) {
 			if (af->skip_final) {
 				af->state = AF_SETTLE;
 				say("focus: schedule stops after the fine scan (best %u %.4f)", af->best, af->best_sharpness);
 				af_go(device, af, af->best);
 				return;
 			}
-			/* (the step-8 grid can be up to 4 positions off the peak: finish with step 2) */
-			af->fine_final = true;
-			af->fine_to = af->best + 4 > AF_FAR ? AF_FAR : af->best + 4;
-			say("focus: fine: coarse best %u %.4f; final pass +-4 step 2", af->best, af->best_sharpness);
-			af_go(device, af, af->best > 4 + AF_NEAR ? af->best - 4 : AF_NEAR);
+			/*
+			 * (2027-01-01) Every module finishes with a finer pass around the coarse best: the
+			 * telephoto +-4 in steps of 2; the wide and front +-4 in steps of 2; the
+			 * ultra-wide's 10-bit DAC moves about 0.22 units per position, so its steps are
+			 * 5 positions (+-10) to stay on whole DAC counts.
+			 */
+			{
+				const unsigned final_radius = tele ? 4u : (f->sensor == SENSOR_ULTRA ? 10u : 4u);
+
+				af->fine_final = true;
+				af->fine_to = af->best + final_radius > AF_FAR ? AF_FAR : af->best + final_radius;
+				say("focus: fine: coarse best %u %.4f; final pass +-%u step %u", af->best, af->best_sharpness,
+				    final_radius, tele ? 2u : (f->sensor == SENSOR_ULTRA ? 5u : 2u));
+				af_go(device, af, af->best > final_radius + AF_NEAR ? af->best - final_radius : AF_NEAR);
+			}
 			return;
 		}
 		af->state = AF_SETTLE;
