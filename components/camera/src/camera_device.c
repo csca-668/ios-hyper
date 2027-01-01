@@ -376,6 +376,9 @@ static const struct prop stream_props[] = {
 	{ "MaximumAllowedFrameRate", "Number", "ReadWrite" }, { "VideoOutputConfigurations", "Collection", "ReadWrite" },
 	{ "VideoOutputsEnabled", "Collection", "ReadWrite" }, { "VideoOutputHandlers", "Collection", "WriteOnly" },
 	{ "DeferAdditionOfAttachments", "Boolean", "ReadWrite" }, { "TorchLevel", "Number", "ReadWrite" },
+	{ "HasFlash", "Boolean", "ReadOnly" }, { "HasTorch", "Boolean", "ReadOnly" },
+	{ "TorchAvailable", "Boolean", "ReadOnly" }, { "TorchActive", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 	{ "HighCurrentTorchEnabled", "Boolean", "ReadWrite" }, { "ColorSpace", "Number", "ReadWrite" }, { "ZoomFactor", "Number", "ReadWrite" },
 	{ "ExposureBias", "Number", "ReadWrite" }, { "DeviceOrientation", "Number", "ReadWrite" }, { "FlashMode", "Number", "ReadWrite" },
 	{ "StillImageCaptureNow", "Collection", "WriteOnly" }, { "LockAENow", "Boolean", "WriteOnly" }, { "UnlockAENow", "Boolean", "WriteOnly" },
@@ -395,6 +398,10 @@ static const struct prop stream_props[] = {
 }, device_props[] = {
 	{ "StreamArray", "Collection", "ReadOnly" }, { "Clock", "Clock", "ReadOnly" }, { "ClientIsActive", "Boolean", "ReadWrite" },
 	{ "SupportedSynchronizedStreamsGroups", "Collection", "ReadOnly" }, { "MemoryPoolID", "Number", "ReadWrite" },
+	/* (the AVCaptureDevice capability queries may look at the device, not only its stream) */
+	{ "HasFlash", "Boolean", "ReadOnly" }, { "HasTorch", "Boolean", "ReadOnly" },
+	{ "TorchAvailable", "Boolean", "ReadOnly" }, { "TorchActive", "Boolean", "ReadOnly" },
+	{ "TorchBeamWidth", "Number", "ReadWrite" },
 };
 
 static CFDictionaryRef
@@ -671,6 +678,10 @@ struct stream {
 	bool            worker_done;    /* the worker has ended, by itself or asked to: set by the worker alone, as it ends */
 	volatile bool   graph_running;  /* the capture graph has started this stream: frames may be given out */
 	int             torch;
+	float           torch_level;    /* the last TorchLevel asked for (0: off; TorchActive) */
+	bool            flash_on;       /* the LED is on for a photograph asked for by StillImageCaptureNow */
+	unsigned        flash_wait;     /* frames left before that frame is taken (the exposure after the LED came on) */
+	uint8_t         flash_mode;     /* FlashMode: 0 off, 1 on, 2 auto */
 	uint64_t        frames, stills_given;
 	uint32_t        alt;            /* (iOS 27, the back camera) the other back sensor the zoom wants: 0 the wide, 3 ultra, 4 tele */
 	uint64_t        alt_asked;      /* (mach time) when it was asked for: no frame of it in 5 s -> the wide again */
@@ -779,6 +790,13 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(CMClockGetHostTimeClock());
 	} else if (key_is(key, "TorchLevel") || key_is(key, "ExposureBias")) {
 		value = number_f(0);
+	} else if (key_is(key, "HasFlash") || key_is(key, "HasTorch") || key_is(key, "TorchAvailable")) {
+		/* (the flash is on the back camera; the front has none, as on the phones this models) */
+		value = CFRetain(!s->camera->front ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TorchActive")) {
+		value = CFRetain(!s->camera->front && s->torch_level > 0.0f ? kCFBooleanTrue : kCFBooleanFalse);
+	} else if (key_is(key, "TorchBeamWidth")) {
+		value = number_f(0);
 	} else if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
 		/*
 		 * ReadWrite, but the capture-graph builder READS these back while it builds the graph
@@ -882,6 +900,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 }
 
 static void torch_set(struct stream *s, CFTypeRef value);
+static void torch_level_set(struct stream *s, float level);
 
 static double
 dict_number(CFDictionaryRef d, const char *name, double otherwise)
@@ -1163,16 +1182,57 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		pthread_mutex_unlock(&s->lock);
 		return 0;
 	}
+	if (key_is(key, "FlashMode")) {
+		/*
+		 * Camera.app sends the still flash as a string: ForceFlashOff, ForceFlashOn, and the
+		 * Auto/Off variants.  Numbers off=0, on=1, auto=2 are the older AVCaptureFlashMode values.
+		 */
+		char text[64] = "";
+		uint8_t mode = 0;
+
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			CFStringGetCString(value, text, sizeof(text), kCFStringEncodingUTF8);
+		} else if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+			int64_t n = 0;
+			CFNumberGetValue(value, kCFNumberSInt64Type, &n);
+			snprintf(text, sizeof(text), "%lld", (long long)n);
+		}
+		if (strstr(text, "Off") != NULL || strcmp(text, "0") == 0) {
+			mode = 0;
+		} else if (strstr(text, "Auto") != NULL || strcmp(text, "2") == 0) {
+			mode = 2;
+		} else if (strstr(text, "On") != NULL || strcmp(text, "1") == 0) {
+			mode = 1;
+		}
+		pthread_mutex_lock(&s->lock);
+		s->flash_mode = mode;
+		pthread_mutex_unlock(&s->lock);
+		say("stream: FlashMode \"%s\" (%s)", text, mode == 1 ? "on" : mode == 2 ? "auto" : "off");
+		return 0;
+	}
 	if (key_is(key, "StillImageCaptureNow")) {
 		/*
 		 * The shutter: the capture graph's still image coordinator asks for a photograph by writing
 		 * this, with what it wants of it (how many pictures, the flash, the settings' number by which
 		 * it will know the frames again). One frame of the sensor goes to the StillImage output for
-		 * each ask.
+		 * each ask.  ForceFlashOn turns the flash LED on here; the worker lets two frames go by
+		 * before delivering the photograph and turns the LED off just before the still render, so
+		 * the exposure that becomes the photograph is taken after the LED is lit.
 		 */
+		bool flash;
+
 		pthread_mutex_lock(&s->lock);
 		s->stills_wanted++;
+		flash = s->flash_mode == 1;
+		if (flash) {
+			s->flash_on = true;
+			s->flash_wait = 2;
+			torch_level_set(s, 1.0f);
+		}
 		pthread_mutex_unlock(&s->lock);
+		if (flash) {
+			say("stream: still flash on (FlashMode ForceFlashOn), waiting %u frames", 2u);
+		}
 		say_once("stream: a photograph asked for", key, value);
 		return 0;
 	}
@@ -1238,24 +1298,44 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 
 /* the flashlight: TorchLevel (0 to 1) as thousandths to the kernel's /dev/hakios-torch (torch=3) */
 static void
-torch_set(struct stream *s, CFTypeRef value)
+torch_level_set(struct stream *s, float level)
 {
-	float level = 0;
 	uint32_t thousandths;
+	ssize_t written;
 
-	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
-		CFNumberGetValue(value, kCFNumberFloatType, &level);
-	}
 	level = level < 0 ? 0 : level > 1 ? 1 : level;
 	thousandths = (uint32_t)(level * 1000 + 0.5f);
 	if (s->torch < 0) {
 		s->torch = open("/dev/hakios-torch", O_WRONLY);
+		if (s->torch < 0) {
+			s->torch_level = 0;
+			say("the flashlight at %u of 1000 NOT TAKEN (no /dev/hakios-torch: %s)", thousandths, strerror(errno));
+			return;
+		}
 	}
-	if (s->torch < 0 || write(s->torch, &thousandths, sizeof(thousandths)) != (ssize_t)sizeof(thousandths)) {
-		say("the flashlight at %u of 1000 NOT TAKEN (no /dev/hakios-torch)", thousandths);
+	written = write(s->torch, &thousandths, sizeof(thousandths));
+	if (written != (ssize_t)sizeof(thousandths)) {
+		/* (the kernel refuses a write when it has given up its torch, e.g. battery too hot) */
+		if (thousandths == 0) {
+			s->torch_level = 0;        /* (off was asked: do not keep claiming it is lit) */
+		}
+		say("the flashlight at %u of 1000 NOT TAKEN (the kernel refused it: %s)", thousandths,
+		    written < 0 ? strerror(errno) : "short write");
 	} else {
+		s->torch_level = level;
 		say("the flashlight at %u of 1000", thousandths);
 	}
+}
+
+static void
+torch_set(struct stream *s, CFTypeRef value)
+{
+	float level = 0;
+
+	if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+		CFNumberGetValue(value, kCFNumberFloatType, &level);
+	}
+	torch_level_set(s, level);
 }
 
 /* ---- the frames ------------------------------------------------------------------------------------- */
@@ -3458,6 +3538,10 @@ worker(void *context)
 			pthread_mutex_unlock(&s->metadata_lock);
 		}
 		pthread_mutex_lock(&s->lock);
+		if (s->flash_on && s->stills_wanted == 0) {
+			torch_level_set(s, 0.0f);
+			s->flash_on = false;
+		}
 		for (int i = 0; s->graph_running && i < OUTPUTS; i++) {
 			struct output *out = &s->out[i];
 
@@ -3473,6 +3557,15 @@ worker(void *context)
 			}
 			if (still && s->stills_wanted == 0) {
 				continue;
+			}
+			if (still && s->flash_on) {
+				if (s->flash_wait > 0) {
+					s->flash_wait--;
+					continue;
+				}
+				torch_level_set(s, 0.0f);
+				s->flash_on = false;
+				say("stream: still flash off, this is the exposure");
 			}
 			/* (a photograph is given only when it went: one asked for and dropped -- no buffer free -- is asked for still) */
 			if (!deliver(s, out, &isp, f, raw, metadata)) {
@@ -3748,6 +3841,10 @@ stream_finalize(CMBaseObjectRef o)
 		CFRelease(s->metadata);
 	}
 	if (s->torch >= 0) {
+		if (s->flash_on) {
+			torch_level_set(s, 0.0f);
+			s->flash_on = false;
+		}
 		close(s->torch);
 	}
 }
@@ -3828,6 +3925,12 @@ device_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
 		value = CFRetain(d->supported);
 	} else if (key_is(key, "SupportedSynchronizedStreamsGroups")) {
 		value = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+	} else if (key_is(key, "HasFlash") || key_is(key, "HasTorch") || key_is(key, "TorchAvailable")) {
+		value = CFRetain(kCFBooleanTrue);
+	} else if (key_is(key, "TorchActive")) {
+		value = CFRetain(kCFBooleanFalse);
+	} else if (key_is(key, "TorchBeamWidth")) {
+		value = number_f(0);
 	} else if (key_is(key, "SupportedISPProcessionSessionTypes")) {
 		/*
 		 * (Apple's spelling.) iOS 26/27's -[BWFigCaptureDevice supportsISPProcessingSessionType:error:] asks,
