@@ -292,7 +292,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
 /hakios/lib/libhakios-clock.dylib SpringBoard chronod /Applications/
-/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
+/hakios/lib/libhakios-edgeback-app.dylib +edgeback Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -372,6 +372,11 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+# (NATIVEMETAL=1) the experimental Metal driver without Vulkan, for the programs metal_nm_procs= names
+if [ -f "$OBJ/libNativeAdrenoMetalV2.dylib" ]; then
+	cp "$OBJ/libNativeAdrenoMetalV2.dylib" "$T/lib/libNativeAdrenoMetalV2.dylib"
+	python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libNativeAdrenoMetalV2.dylib"
+fi
 [ -f "$T/lib/libhakios-clock.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-clock.dylib"
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 [ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"

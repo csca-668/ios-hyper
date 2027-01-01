@@ -4,6 +4,7 @@ What changed on the phone since the first release, oldest first.
 
 ## 2026-12-13
 
+- Installing iOS's storage: the installer waits until the phone has really started it, and shows what the phone said when it fails (#71)
 - First public release: iOS 27
 - Faster start, without a black screen
 - Boot menu keeps logs after a crash
@@ -276,6 +277,32 @@ tags yet, so the current work is one section.
 
 - Search in Settings answers at once
 - Waits in Apple's apps no longer grow with the time since the start
+- Control Center: the controls for the rear screen and HyperOS are together under "Xiaomi"; Headphone Levels is there once
+- Apps from the App Store start with iOS's own saved start data again, unless Back gesture is on
+- Rows in a scrolled list no longer show another row's title
+- The speaker no longer switches off for a moment as a sound begins
+- The two fastest cores stop at 3.65 GHz instead of 4.61: half the power at the top (`scmi_prime_max=0`: as before)
+- The two fastest cores idle slower while the display is off (`scmi_prime_idle=0`: as before)
+
+## 2026-12-31
+
+- JIT for the apps you pick (Settings > Xiaomi > JIT), which emulators need; off until you turn an app on
+- Shorter waits for the graphics chip when a program waits for several things at once (#78)
+- Storage: the read cache leaves the kernel's private memory alone, and reading a mapped page never waits for a save (#80)
+- App Store: the download sign-in's code screen has a way back to the password and to the download account (#81)
+- Test builds: the log kept in storage (`ufs_klog=1`) is written each second at the start, and once more as the system stops (#79)
+- App Store: the download sign-in warns after several tries that did not work, before Apple locks the account (#73)
+- For developers: NativeMetal V2, a Metal driver without Vulkan between, as an experiment. Only in builds with `NATIVEMETAL=1`, and only
+  for the programs named in `metal_nm_procs=` (#69)
+
+## 2027-01-01
+
+- The boot menu comes right after the phone's own logo. The Project Silicium logo is gone, and so is some 9 s of waiting: the
+  UEFI no longer looks for other systems first. Needs a newly built boot image
+- The UEFI drew its log where nobody sees it and emptied 43 MB of cache after every message. It no longer does: the Xiaomi 17
+  Pro Max was in iOS 42 s after its logo instead of 63 s. Needs a newly built boot image
+- A computer on the cable costs less power while nothing is sent: `hakios-usbmuxd` sleeps until there is something to do (it
+  woke the processor some 320 times a second), and the kernel looks at the USB controller every 10 ms instead of every 1 ms
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

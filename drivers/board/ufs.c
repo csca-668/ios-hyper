@@ -254,8 +254,8 @@ static bool ufs_dsu_native;                     /* its reads go through the exte
 /* (core8) printf goes to the message buffer alone, which the PC sees only after the run: these lines to the log it follows too */
 extern void loader_log_line(const char *line);
 #define ufs_say(...) do { char say_[512]; printf(__VA_ARGS__); snprintf(say_, sizeof(say_), __VA_ARGS__); loader_log_line(say_); } while (0)
-static uint32_t ufs_nw, ufs_nwr, ufs_own, ufs_klog, ufs_klog_secs = 5, ufs_c8;   /* (ufs_c8: boot-arg c8=, see hakios_ufs_init) */
-static bool ufs_nwr_on, ufs_own_on, ufs_poller = true;
+static uint32_t ufs_nw, ufs_nwr, ufs_nw_verify = 1, ufs_own, ufs_klog, ufs_klog_secs = 5, ufs_c8;   /* (ufs_c8: boot-arg c8=, see hakios_ufs_init) */
+static bool ufs_nwr_on, ufs_own_on, ufs_poller = true, ufs_klog_secs_given;
 static struct ufshc_window *ufs_plan;            /* the var store's windows, as a ufs_nwr=1 run has them (sorted) */
 static uint32_t ufs_plan_n;
 static uint64_t ufs_nw_planned, ufs_nw_pieces, ufs_nw_refused, ufs_nw_native, ufs_nw_native_bytes, ufs_nw_bad;
@@ -946,14 +946,15 @@ ufs_nw_real_piece(void *arg, uint8_t lun, uint64_t lba, uint64_t blocks, uint64_
 
 /*
  * Whole blocks [offset, offset + len) of darwin (the DSU image) from src, natively: the pieces written, the unit's cache
- * flushed, all of it read back natively and compared. 0, or an error (EIO for a read back that differs).
+ * flushed, and verified per ufs_nw_verify (0=off, 1=default, full readback, 2=tiered: full for <=64 KB small/metadata writes,
+ * first+last 4 KB edge readback for >64 KB bulk writes). 0, or an error (EIO for a read back that differs).
  */
 static int
 ufs_write_native(uint64_t offset, const uint8_t *src, uint64_t len)
 {
 	struct ufs_nw_real r = { .src = src, .lun = ufs_dsu_lun };
 	uint64_t chunk = 1u << 20;
-	uint8_t *b;
+	uint8_t *b = NULL;
 	int error;
 
 	if (offset / 4096 < ufs_write_first) {
@@ -967,20 +968,46 @@ ufs_write_native(uint64_t offset, const uint8_t *src, uint64_t len)
 		printf("ufs: nw: darwin bytes %llu..%llu: the native write FAILED (%d)\n", offset, offset + len - 1, error);
 		return error;
 	}
-	b = kalloc_data(chunk, Z_WAITOK);
-	if (b == NULL) {
-		return ENOMEM;
-	}
-	for (uint64_t at = 0; at < len && error == 0; at += chunk) {
-		uint64_t n = len - at < chunk ? len - at : chunk;
+	if (ufs_nw_verify == 1 || (ufs_nw_verify == 2 && len <= 65536u)) {
+		uint64_t alloc_sz = len < chunk ? len : chunk;
 
-		error = ufs_read_dsu_native(offset + at, b, n);
-		if (error == 0 && memcmp(b, src + at, (size_t)n) != 0) {
-			printf("ufs: nw: darwin bytes %llu..%llu read back natively DIFFERENT\n", offset + at, offset + at + n - 1);
+		b = kalloc_data((size_t)alloc_sz, Z_WAITOK);
+		if (b == NULL) {
+			return ENOMEM;
+		}
+		for (uint64_t at = 0; at < len && error == 0; at += alloc_sz) {
+			uint64_t n = len - at < alloc_sz ? len - at : alloc_sz;
+
+			error = ufs_read_dsu_native(offset + at, b, n);
+			if (error == 0 && memcmp(b, src + at, (size_t)n) != 0) {
+				printf("ufs: nw: darwin bytes %llu..%llu read back natively DIFFERENT\n", offset + at, offset + at + n - 1);
+				error = EIO;
+			}
+		}
+		kfree_data(b, (size_t)alloc_sz);
+	} else if (ufs_nw_verify == 2) {
+		const uint64_t edge = 4096u;
+		uint64_t tail_off = len - edge;
+
+		b = kalloc_data((size_t)edge, Z_WAITOK);
+		if (b == NULL) {
+			return ENOMEM;
+		}
+		error = ufs_read_dsu_native(offset, b, edge);
+		if (error == 0 && memcmp(b, src, (size_t)edge) != 0) {
+			printf("ufs: nw: darwin bytes %llu..%llu (head) read back natively DIFFERENT\n", offset, offset + edge - 1);
 			error = EIO;
 		}
+		if (error == 0 && tail_off > 0) {
+			error = ufs_read_dsu_native(offset + tail_off, b, edge);
+			if (error == 0 && memcmp(b, src + tail_off, (size_t)edge) != 0) {
+				printf("ufs: nw: darwin bytes %llu..%llu (tail) read back natively DIFFERENT\n",
+				    offset + tail_off, offset + len - 1);
+				error = EIO;
+			}
+		}
+		kfree_data(b, (size_t)edge);
 	}
-	kfree_data(b, chunk);
 	if (error == 0) {
 		ufs_nw_native++;
 		ufs_nw_native_bytes += len;
@@ -1096,8 +1123,10 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 			ufs_writes++;
 			ufs_write_bytes += len;
 			if (ufs_writes == 1 || ufs_writes % 1000 == 0) {
-				ufs_say("ufs: nw: %llu native writes so far (%llu MB), each read back the same, %llu failed\n", ufs_writes,
-				    ufs_write_bytes >> 20, ufs_nw_bad);
+				const char *vmode = ufs_nw_verify == 1 ? "full readback verified" :
+				    ufs_nw_verify == 2 ? "tiered readback verified" : "readback verify off";
+				ufs_say("ufs: nw: %llu native writes so far (%llu MB), %s, %llu failed\n", ufs_writes,
+				    ufs_write_bytes >> 20, vmode, ufs_nw_bad);
 			}
 			lck_mtx_unlock(&ufs_write_mtx);
 			return 0;
@@ -2653,7 +2682,16 @@ static void
 ufs_klog_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	for (;;) {
-		IOSleep(ufs_klog_secs * 1000);
+		uint64_t up_ns = 0;
+		uint32_t wait_ms = ufs_klog_secs * 1000;
+
+		if (!ufs_klog_secs_given && ufs_klog_boot != 0) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - ufs_klog_boot, &up_ns);
+			if (up_ns < 120ULL * NSEC_PER_SEC && wait_ms > 1000) {
+				wait_ms = 1000;
+			}
+		}
+		IOSleep(wait_ms);
 		if (ufs_closing) {
 			return;
 		}
@@ -2661,6 +2699,53 @@ ufs_klog_thread(__unused void *arg, __unused wait_result_t wr)
 		ufs_klog_round(1);
 		lck_mtx_unlock(&ufs_klog_mtx);
 	}
+}
+
+void hakios_ufs_klog_quiesce(void);
+void
+hakios_ufs_klog_quiesce(void)
+{
+	struct ufs_klog_header h;
+	uint32_t len, head_len, ring_at, wrapped;
+	uint64_t now_ns = 0;
+
+	if (!ufs_klog_writing || ufs_klog_part == BLOCK_MAX_PARTS || ufs_klog_stage == NULL ||
+	    loader_live.magic != 0x214556494c554e58ULL || loader_live.log == NULL) {
+		return;
+	}
+	len = *loader_live.log_len;
+	ring_at = *loader_live.log_ring_at;
+	wrapped = *loader_live.log_wrapped;
+	head_len = len < UFS_KLOG_HEAD ? len : UFS_KLOG_HEAD;
+	if (ring_at >= UFS_KLOG_RING) {
+		ring_at = 0;
+	}
+	memset(ufs_klog_stage, 0, UFS_KLOG_USED);
+	memcpy(ufs_klog_stage + 4096, loader_live.log, head_len);
+	if (len > UFS_KLOG_HEAD || wrapped) {
+		memcpy(ufs_klog_stage + 4096 + UFS_KLOG_HEAD, loader_live.log + UFS_KLOG_HEAD, wrapped ? UFS_KLOG_RING : ring_at);
+	}
+	if (ufshc_quiesce_write(ufs_klog_lun, ufs_klog_lba + 1, ufs_klog_stage + 4096, (UFS_KLOG_USED - 4096) / 4096) != 0) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - ufs_klog_boot, &now_ns);
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, UFS_KLOG_MAGIC, 8);
+	h.version = 1;
+	h.header_bytes = sizeof(h);
+	h.boot_id = ufs_klog_boot;
+	h.seq = ufs_klog_seq + 1;
+	h.head_size = UFS_KLOG_HEAD;
+	h.ring_size = UFS_KLOG_RING;
+	h.head_len = head_len;
+	h.ring_at = ring_at;
+	h.wrapped = wrapped;
+	h.state = 3;
+	h.uptime_ms = now_ns / 1000000;
+	h.written = ufs_klog_written + UFS_KLOG_USED / 4096;
+	h.crc = ufs_klog_crc(&h);
+	memcpy(ufs_klog_stage, &h, sizeof(h));
+	(void)ufshc_quiesce_write(ufs_klog_lun, ufs_klog_lba, ufs_klog_stage, 1);
 }
 
 /* the run ending in order: one round more, saying so */
@@ -2993,6 +3078,9 @@ ufs_stage2_setup(void)
 	if (ufs_klog != 0) {
 		thread_t thread;
 
+		lck_mtx_lock(&ufs_klog_mtx);
+		ufs_klog_round(1);
+		lck_mtx_unlock(&ufs_klog_mtx);
 		if (kernel_thread_start(ufs_klog_thread, NULL, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
@@ -3552,9 +3640,14 @@ hakios_ufs_init(void)
 			ufs_klog = (ufs_c8 & 16) ? 1 : (ufs_c8 & 32) ? 2 : 0;
 			PE_parse_boot_argn("ufs_nw", &ufs_nw, sizeof(ufs_nw));
 			PE_parse_boot_argn("ufs_nwr", &ufs_nwr, sizeof(ufs_nwr));
+			/* boot-arg ufs_nw_verify=N: what is read back of a native write: 1 (default) all of it, 2 both ends only when over 64 KB, 0 nothing */
+			PE_parse_boot_argn("ufs_nw_verify", &ufs_nw_verify, sizeof(ufs_nw_verify));
+			if (ufs_nw_verify > 2) {
+				ufs_nw_verify = 1;
+			}
 			PE_parse_boot_argn("ufs_own", &ufs_own, sizeof(ufs_own));
 			PE_parse_boot_argn("ufs_klog", &ufs_klog, sizeof(ufs_klog));
-			PE_parse_boot_argn("ufs_klog_secs", &ufs_klog_secs, sizeof(ufs_klog_secs));
+			ufs_klog_secs_given = PE_parse_boot_argn("ufs_klog_secs", &ufs_klog_secs, sizeof(ufs_klog_secs));
 			if (ufs_klog_secs < 1 || ufs_klog_secs > 600) {
 				ufs_klog_secs = 5;
 			}
