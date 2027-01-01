@@ -404,6 +404,10 @@ static volatile int32_t ssc_tof_mm = -1;
 #define SSC_TOF_STREAM          92u
 static volatile bool ssc_tof_want, ssc_tof_live;
 static bool ssc_tof_on;
+/* the wide camera's AK7323 OIS manager: only while its sensor streams */
+#define SSC_OIS_STREAM          93u
+static volatile bool ssc_ois_want, ssc_ois_live;
+static bool ssc_ois_on;
 static uint32_t ssc_counts[8];                  /* samples of: accel gyro light prox mag pressure */
 static LCK_SPIN_DECLARE(ssc_shown_lock, &adsp_lock_group);
 
@@ -725,6 +729,30 @@ ssc_event(unsigned index, uint64_t low, uint64_t high, uint32_t msg_id, const ui
 					ssc_say("ssc: tof #%u: %d mm (range status %u, sensor status %u, %u floats)\n",
 					    st->samples, mm, range_status, status, count);
 				}
+			}
+			break;
+		}
+		if (strcmp(st->type, "ois_manager") == 0 && msg_id == 0x400) {
+			st->samples++;
+			if (st->samples <= 3 || st->samples % 5000 == 0) {
+				uint32_t words[16];
+				unsigned nw = 0, other = 0;
+				char line[200] = "";
+
+				ssc_rd_init(&r, p, n);
+				while (ssc_next(&r, &f) == 1) {
+					if (f.num == 1 && f.wt == SSC_PB_FIXED32) {
+						if (nw < 16) {
+							words[nw++] = (uint32_t)f.v;
+						}
+					} else if (f.wt == SSC_PB_LEN) {
+						other = f.len;
+					}
+				}
+				for (unsigned i = 0; i < nw; i++) {
+					snprintf(line + strlen(line), sizeof(line) - strlen(line), " %08x", words[i]);
+				}
+				ssc_say("ssc: ois_manager #%u (msg 0x%x, %u words, other %u):%s\n", st->samples, msg_id, nw, other, line);
 			}
 			break;
 		}
@@ -1130,8 +1158,9 @@ ssc_pump(uint32_t ms, volatile bool *done)
 		if (m == NULL) {
 			uint64_t now = now_us();
 
-			if (ssc_tof_live && ssc_tof_want != ssc_tof_on) {
-				break;          /* let ssc_tof_service() switch the ToF stream */
+			if ((ssc_tof_live && ssc_tof_want != ssc_tof_on) ||
+			    (ssc_ois_live && ssc_ois_want != ssc_ois_on)) {
+				break;          /* let ssc_tof_service()/ssc_ois_service() switch the stream */
 			}
 			/* (12-30) until something comes; it looked every 2 ms before. A word's writer wakes it too (ssc_read_now()) */
 			assert_wait_timeout((event_t)&ssc_queued, THREAD_UNINT, now < end ? (uint32_t)MIN(end - now, 500000) + 1 : 1,
@@ -1214,6 +1243,73 @@ hakios_ssc_tof(bool on)
 	}
 }
 
+/*
+ * The wide camera's AK7323 OIS manager.  It is an SNS sensor of type
+ * "ois_manager" at 1000-1660 Hz; the standard sensor configuration starts it,
+ * and SNS_SET_OIS_MODE (message 0x20d, field 1 = mode) turns its OIS loop on.
+ * Only the SSC thread sends QMI; the camera driver sets ssc_ois_want when the
+ * wide sensor starts streaming and clears it when that stream stops.
+ */
+static void
+ssc_ois_service(void)
+{
+	struct ssc_sensor *sensor = NULL;
+	struct ssc_stream *st = &ssc_streams[SSC_OIS_STREAM];
+	uint8_t config[8], mode_payload[2] = { 0x08, 0x01 };
+	struct ssc_pb c = { config, 0, sizeof(config), false };
+
+	if (ssc_ois_want == ssc_ois_on) {
+		return;
+	}
+	for (unsigned j = 0; j < ssc_found_count; j++) {
+		if (strcmp(ssc_found[j].type, "ois_manager") == 0 &&
+		    (!ssc_found[j].have_attrs || ssc_found[j].available)) {
+			sensor = &ssc_found[j];
+			break;
+		}
+	}
+	if (sensor == NULL) {
+		ssc_ois_on = ssc_ois_want;
+		return;
+	}
+	if (ssc_ois_want) {
+		bzero(st, sizeof(*st));
+		st->role = SSC_ROLE_DATA;
+		st->sensor = (unsigned)(sensor - ssc_found);
+		strlcpy(st->type, "ois_manager", sizeof(st->type));
+		ssc_pb_fixed32(&c, 1, 0x447a0000u);	/* 1000 Hz */
+		if (ssc_request(SSC_OIS_STREAM, sensor->low, sensor->high, SSC_MSG_SENSOR_CONFIG, config, c.n)) {
+			ssc_ois_on = true;
+			ssc_say("ssc: ois_manager stream on at 1000 Hz (wide camera)\n");
+			ssc_pump(50, NULL);	/* let the hub make the sensor instance */
+			if (ssc_request(SSC_OIS_STREAM, sensor->low, sensor->high, 0x20du, mode_payload, sizeof(mode_payload))) {
+				ssc_say("ssc: ois_manager mode 1 requested (SNS_SET_OIS_MODE)\n");
+			} else {
+				ssc_say("ssc: ois_manager mode request did not go out\n");
+			}
+		} else {
+			st->role = SSC_ROLE_NONE;
+			ssc_say("ssc: ois_manager stream was not asked for\n");
+		}
+	} else {
+		ssc_ois_on = false;	/* before pumping, so the pump is not cut short */
+		(void)ssc_request(SSC_OIS_STREAM, sensor->low, sensor->high, SSC_MSG_DISABLE, NULL, 0);
+		ssc_pump(100, NULL);
+		ssc_close(SSC_OIS_STREAM);
+		st->role = SSC_ROLE_NONE;
+		ssc_say("ssc: ois_manager stream off (wide camera stopped)\n");
+	}
+}
+
+void
+hakios_ssc_ois(bool on)
+{
+	ssc_ois_want = on;
+	if (ssc_ois_live) {
+		thread_wakeup((event_t)&ssc_queued);
+	}
+}
+
 static const char *const ssc_types[] = {
 	"accel", "gyro", "mag", "pressure", "ambient_light", "proximity", "rgb", "ambient_temperature", "humidity",
 	"hall", "sar", "device_orient", "gravity", "rotv", "game_rv", "geomag_rv", "sig_motion", "amd", "pedometer",
@@ -1221,6 +1317,8 @@ static const char *const ssc_types[] = {
 	"hinge_angle", "color", "presence", "human_presence_detect", "ontable_detect", "tilt_to_wake",
 	/* (12-30) VL53L1 ToF: the sensor hub has it on the rear camera, under the "tof" data type. */
 	"tof",
+	/* (2027-01-01) the wide camera's AK7323 OIS manager (sensors.qsh.so: ois_manager). */
+	"ois_manager",
 };
 
 static void
@@ -1310,6 +1408,7 @@ ssc_serve(uint32_t ms, uint32_t mag_rate)
 
 	while ((now = now_us()) < end) {
 		ssc_tof_service();
+		ssc_ois_service();
 		ssc_pump((uint32_t)MIN((end - now) / 1000 + 1, 2500), ssc_demand != 0 ? &ssc_field_asked : NULL);
 		if (ssc_demand == 0) {
 			continue;
@@ -1379,6 +1478,7 @@ ssc_stream_test(void)
 	}
 	if (ssc_level >= 3) {
 		ssc_tof_live = true;
+		ssc_ois_live = true;
 		/* ssc=3: the streams stay on for good; the kept lines said again with ssc_again=N, and a summary every 5 min */
 		ssc_say("ssc: %u streams on for iOS (ssc=3)\n", count);
 		/* boot-arg ssc_demand=1: the compass runs only while something reads it (0, the default: always) */

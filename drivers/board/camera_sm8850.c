@@ -68,6 +68,7 @@ extern bool hakios_touch_smmu_share(uint64_t iova, uint64_t l3, uint32_t *bank);
 extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the DSPs' drivers */
 extern int proc_selfpid(void);
 extern void hakios_ssc_tof(bool on);
+extern void hakios_ssc_ois(bool on);
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
@@ -2438,6 +2439,7 @@ cam_dev_close(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 	wakeup(&ready_seq);
 	lck_mtx_unlock(cam_mtx);
 	hakios_ssc_tof(false);
+	hakios_ssc_ois(false);
 	say("ios: /dev/hakios-camera closed: the stream stops\n");
 	return 0;
 }
@@ -3659,6 +3661,7 @@ sensor_stream(const struct sensor *s)
 	struct ae_state ae = { cur->vts, cur->exp, cur->gain };  /* the table's own starting values */
 	int writing = -1;
 	uint32_t line_ns = 33333333u / cur->vts, intervals = 0;  /* 30 fps until measured */
+	bool ois = cur == &links[2];	/* the wide camera's AK7323 OIS manager */
 
 	(void)PE_parse_boot_argn("cam8_secs", &secs, sizeof(secs));
 	(void)PE_parse_boot_argn("cam8_every", &every, sizeof(every));
@@ -3678,6 +3681,9 @@ sensor_stream(const struct sensor *s)
 	ready_idx = -1;
 	if (cam_mtx != NULL) {
 		lck_mtx_unlock(cam_mtx);
+	}
+	if (ois) {
+		hakios_ssc_ois(true);
 	}
 	wm_queue(buf_iova8(1));
 	/* the lens was woken in sensor_run before stream on (run cam8d5, 12:05: woken here it cost the two queued buffers) */
@@ -3865,6 +3871,9 @@ sensor_stream(const struct sensor *s)
 		us(300);
 	}
 	lens_stop();
+	if (ois) {
+		hakios_ssc_ois(false);
+	}
 	say("stream: end -- %u frames, %u overflows\n", frames, ovf);
 }
 
