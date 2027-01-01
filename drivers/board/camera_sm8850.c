@@ -43,6 +43,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
@@ -3066,6 +3067,201 @@ SYSCTL_PROC(_hw_sensors, OID_AUTO, tele_cal, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     0, tele_cal_sysctl, "A", "the telephoto's focus calibration: far chart distance (mm), near chart distance (mm), "
     "far DAC, near DAC");
 
+/*
+ * (2027-01-01) hw.sensors.eeprom_diag: a diagnostic reader for the EEPROM calibration work (AWB/LSC/PDAF
+ * blocks, module data).  The camera buses are bit-banged without a lock and the streaming thread is the
+ * one that uses them, so a sysctl WRITE only queues a request, "<address> <offset> <length>" (hex,
+ * length up to 1024 bytes), which the streaming thread carries out in 64-byte pieces between frames.
+ * A READ returns "none", "busy", or "ok <address> <offset> <length> <hex bytes>" / "err ..." with the
+ * request's three numbers.  The address is the EEPROM's 7-bit I2C address; the request runs on the lens
+ * that was streaming when it was written.  Offsets are 16-bit EEPROM addresses (the P24U128B has 16 KB).
+ */
+#define EEPROM_DIAG_MAX          1024u
+#define EEPROM_DIAG_CHUNK        64u
+static volatile uint32_t eeprom_req_seq, eeprom_done_seq, eeprom_run_seq;
+static volatile uint8_t eeprom_req_addr;
+static uint8_t eeprom_req_lens, eeprom_diag_lens, eeprom_diag_addr;
+static volatile uint16_t eeprom_req_off, eeprom_req_len;
+static uint16_t eeprom_diag_off, eeprom_diag_len, eeprom_run_pos;
+static volatile bool eeprom_run_bad, eeprom_diag_ok;
+static uint8_t eeprom_diag_buf[EEPROM_DIAG_MAX];
+static char eeprom_diag_text[EEPROM_DIAG_MAX * 2 + 80];
+
+static bool
+eeprom_diag_hex(const char **sp, uint32_t *out)
+{
+	const char *p = *sp;
+	uint32_t v = 0;
+	unsigned digits = 0;
+
+	while (*p == ' ' || *p == '\t') {
+		p++;
+	}
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		p += 2;
+	}
+	for (;;) {
+		unsigned d;
+		char c = *p;
+
+		if (c >= '0' && c <= '9') {
+			d = (unsigned)(c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			d = (unsigned)(c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			d = (unsigned)(c - 'A' + 10);
+		} else {
+			break;
+		}
+		if (++digits > 8) {
+			return false;
+		}
+		v = (v << 4) | d;
+		p++;
+	}
+	if (digits == 0) {
+		return false;
+	}
+	*sp = p;
+	*out = v;
+	return true;
+}
+
+static int
+eeprom_diag_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char cmd[64];
+	int error;
+
+	if (req->newptr != USER_ADDR_NULL) {
+		uint32_t addr, off, len;
+		const char *p;
+
+		if (req->newlen == 0 || req->newlen >= sizeof(cmd)) {
+			return EINVAL;
+		}
+		error = SYSCTL_IN(req, cmd, req->newlen);
+		if (error != 0) {
+			return error;
+		}
+		cmd[req->newlen] = 0;
+		p = cmd;
+		if (!eeprom_diag_hex(&p, &addr) || !eeprom_diag_hex(&p, &off) || !eeprom_diag_hex(&p, &len)) {
+			return EINVAL;
+		}
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+			p++;
+		}
+		if (*p != 0) {
+			return EINVAL;
+		}
+		if (addr < 0x50 || addr > 0x5f || len == 0 || len > EEPROM_DIAG_MAX || off + len > 0x4000) {
+			return EINVAL;
+		}
+		if (eeprom_req_seq != eeprom_done_seq) {
+			return EBUSY;
+		}
+		if (cur != &links[0] && cur != &links[1] && cur != &links[2] && cur != &links[3]) {
+			return ENODEV;
+		}
+		eeprom_req_addr = (uint8_t)addr;
+		eeprom_req_off = (uint16_t)off;
+		eeprom_req_len = (uint16_t)len;
+		eeprom_req_lens = (uint8_t)(cur - links);
+		OSMemoryBarrier();
+		eeprom_req_seq = eeprom_req_seq + 1;
+		return 0;
+	}
+	if (eeprom_req_seq == 0) {
+		return SYSCTL_OUT(req, "none", 5);
+	}
+	if (eeprom_req_seq != eeprom_done_seq) {
+		return SYSCTL_OUT(req, "busy", 5);
+	}
+	OSMemoryBarrier();
+	{
+		int n = snprintf(eeprom_diag_text, sizeof(eeprom_diag_text), "%s %02x %04x %u ",
+		    eeprom_diag_ok ? "ok" : "err", eeprom_diag_addr, eeprom_diag_off, eeprom_diag_len);
+		char *o = eeprom_diag_text + n;
+
+		if (eeprom_diag_ok) {
+			static const char digits[] = "0123456789abcdef";
+
+			for (unsigned i = 0; i < eeprom_diag_len; i++) {
+				*o++ = digits[eeprom_diag_buf[i] >> 4];
+				*o++ = digits[eeprom_diag_buf[i] & 15];
+			}
+		}
+		*o = 0;
+		return SYSCTL_OUT(req, eeprom_diag_text, (unsigned)(o - eeprom_diag_text) + 1);
+	}
+}
+
+SYSCTL_PROC(_hw_sensors, OID_AUTO, eeprom_diag, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL,
+    0, eeprom_diag_sysctl, "A", "diagnostic EEPROM reader on the streaming lens: write \"address offset length\" in hex (length up to 1024), read for \"busy\" or \"ok|err address offset length hex\"");
+
+static void
+eeprom_diag_service(void)
+{
+	uint32_t seq = eeprom_req_seq;
+
+	OSMemoryBarrier();
+	if (seq == eeprom_done_seq) {
+		return;
+	}
+	if (seq != eeprom_run_seq) {
+		eeprom_run_seq = seq;
+		eeprom_run_pos = 0;
+		eeprom_run_bad = false;
+		eeprom_diag_addr = eeprom_req_addr;
+		eeprom_diag_off = eeprom_req_off;
+		eeprom_diag_len = eeprom_req_len;
+		eeprom_diag_lens = eeprom_req_lens;
+		if (eeprom_diag_lens != (uint8_t)(cur - links)) {
+			eeprom_run_bad = true;
+		}
+	}
+	if (!eeprom_run_bad && eeprom_run_pos < eeprom_diag_len) {
+		unsigned n = eeprom_diag_len - eeprom_run_pos;
+
+		if (n > EEPROM_DIAG_CHUNK) {
+			n = EEPROM_DIAG_CHUNK;
+		}
+		if (!eeprom_read(eeprom_diag_addr, (uint16_t)(eeprom_diag_off + eeprom_run_pos),
+		    eeprom_diag_buf + eeprom_run_pos, n)) {
+			eeprom_run_bad = true;
+		} else {
+			eeprom_run_pos = (uint16_t)(eeprom_run_pos + n);
+		}
+	}
+	if (eeprom_run_bad || eeprom_run_pos >= eeprom_diag_len) {
+		eeprom_diag_ok = !eeprom_run_bad;
+		OSMemoryBarrier();
+		eeprom_done_seq = seq;
+		say("lens: EEPROM diag %s: 0x%02x + 0x%04x, %u bytes\n", eeprom_diag_ok ? "read" : "FAILED",
+		    eeprom_diag_addr, eeprom_diag_off, eeprom_diag_len);
+	}
+}
+
+static void
+eeprom_diag_abort(void)
+{
+	uint32_t seq = eeprom_req_seq;
+
+	OSMemoryBarrier();
+	if (seq == eeprom_done_seq) {
+		return;
+	}
+	eeprom_diag_ok = false;
+	eeprom_diag_addr = eeprom_req_addr;
+	eeprom_diag_off = eeprom_req_off;
+	eeprom_diag_len = eeprom_req_len;
+	eeprom_diag_lens = eeprom_req_lens;
+	OSMemoryBarrier();
+	eeprom_done_seq = seq;
+}
+
 static bool
 tele_ois_download(void)
 {
@@ -4000,6 +4196,7 @@ sensor_stream(const struct sensor *s)
 					next_export = now + every * tick;
 				}
 			}
+			eeprom_diag_service();
 			writing = c;
 			last_change = now;
 		}
@@ -4023,6 +4220,7 @@ sensor_stream(const struct sensor *s)
 		}
 		us(300);
 	}
+	eeprom_diag_abort();
 	lens_stop();
 	if (ois) {
 		hakios_ssc_ois(false);
