@@ -251,15 +251,33 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 	double target, green = (isp->meter_center ? s->center[1] : s->mean[1]) * isp->digital;
 	double mean = green > 0.5 ? green : 0.5;
 	double bright = s->bright * isp->digital;
-	uint32_t fast = f->frame_lines_min - f->margin;
 	/*
 	 * The sensor's own longest frame, not twice its shortest: the wide sensor's now ranges from
-	 * 6600 lines (30 fps, 33 ms) to 7940 lines (40 ms); it was fixed at 7940 before.  Asking for more
+	 * 3300 lines (60 fps, 16.7 ms) to 7940 lines (40 ms); it was fixed at 7940 before.  Asking for more
 	 * is clamped by the kernel, so the frame never matches what AE asked for and every step waits 15 frames.
 	 */
 	uint32_t longest = isp->max_frame_lines ? isp->max_frame_lines :
 	    f->frame_lines_max ? f->frame_lines_max : 2 * f->frame_lines_min;
-	uint32_t lines, gain, frame_lines = 0;
+	/*
+	 * The stream's maximum frame rate sets the frame's length in lines.  A 60 fps stream must stay at
+	 * 3300 lines even in low light (gain and digital gain instead); a 30 fps one is held at 6600 but
+	 * may stretch towards the sensor's 7940 for a long exposure.
+	 */
+	uint32_t fps_lines = 0;
+	if (isp->fps_max > 0 && f->line_ns > 0) {
+		double at_fps = 1e9 / ((double)isp->fps_max * f->line_ns);
+		uint32_t lines_at_fps = (uint32_t)(at_fps + 0.999);
+
+		if (lines_at_fps >= f->frame_lines_min && lines_at_fps <= longest) {
+			fps_lines = lines_at_fps;
+		}
+	}
+	uint32_t fast = (fps_lines ? fps_lines : f->frame_lines_min) - f->margin;
+	if (fps_lines && isp->fps_max >= 50 && longest > fps_lines) {
+		longest = fps_lines;
+	}
+	uint32_t keep_lines = f->frame_lines > fps_lines ? f->frame_lines : fps_lines;
+	uint32_t lines, gain, frame_lines = fps_lines;
 	uint32_t gain_max = f->gain_max;
 	double digital = 1, digital_max = isp->digital_max > 0 ? isp->digital_max : 4;
 	bool lock_adjust = false;
@@ -311,7 +329,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 			c->command = HAKIOS_CAMERA_EXPOSURE;
 			c->a = f->exposure_lines;
 			c->b = gain;
-			c->c = f->frame_lines;
+			c->c = keep_lines;
 			return true;
 		}
 		isp->ae_frames++;
@@ -352,7 +370,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 			c->command = HAKIOS_CAMERA_EXPOSURE;
 			c->a = f->exposure_lines;
 			c->b = f->gain;
-			c->c = f->frame_lines;
+			c->c = keep_lines;
 			return true;
 		}
 		if (fabsf((float)bias - isp->ae_lock_sent_bias) < 0.001f) {
@@ -396,7 +414,7 @@ isp_ae(struct isp *isp, const struct hakios_camera_frame *f, const struct isp_st
 				c->command = HAKIOS_CAMERA_EXPOSURE;
 				c->a = f->exposure_lines;
 				c->b = f->gain;
-				c->c = f->frame_lines;
+				c->c = keep_lines;
 				return true;
 			}
 			return false;

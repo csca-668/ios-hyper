@@ -430,7 +430,7 @@ struct fmt {
 	bool            sifr;
 	int             fes_width, fes_height, crop_width, crop_height;
 };
-#define FORMATS 3
+#define FORMATS 4
 
 /* ---- the formats ----------------------------------------------------------------------------------- */
 
@@ -614,7 +614,8 @@ static const struct camera {
 	/*
 	 * Darwin 26/27: the identity is an iPhone 11 (iPhone12,1), so the formats are N104's, from
 	 * CMCapture.framework/N104/AVCaptureSession.plist: "Photo", "Video-FullSensor-FES-30" (1080p and 720p at
-	 * 30 and the High preset), "Video-60" (back) or "Video-30" (front: UHD). None of D22's would match.
+	 * 30 and the High preset), "Video-60" (back 4K) and "Video-FES-60" (back 1080p/720p 60); the front is
+	 * "Video-30" (UHD). None of D22's would match.
 	 */
 	/*
 	 * (12-11, owner: the photo in Photos was cut to ~2/3 of the preview) the Camera app's session runs format 1 (the
@@ -624,7 +625,8 @@ static const struct camera {
 	 */
 	{ false, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 4.25, 1.8, 1.4, 68.0,
 	  { { 4224, 3168, 60, true, 0, 0, 4032, 3024 }, { 4224, 3168, 30, true, 2304, 1728, 4032, 3024 },
-	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 } }, 0x0503 },       /* N104's DefaultSensorIDs */
+	    { 4224, 2384, 60, true, 0, 0, 4224, 2376 },
+	    { 4224, 2384, 60, true, 2304, 1296, 0, 0 } }, 0x0503 },       /* N104's Photo, FES-30, Video-60 and Video-FES-60 */
 	{ true, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 2.71, 2.2, 1.0, 70.0,
 	  { { 4032, 3024, 30, true, 0, 0, 4032, 3024 }, { 4032, 3024, 30, true, 2112, 1584, 4032, 3024 },
 	    { 4032, 2272, 30, true, 0, 0, 4032, 2268 } }, 0x0514 },
@@ -1201,8 +1203,15 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
 		}
-		*(key_is(key, "MinimumFrameRate") ? &s->min_fps : &s->max_fps) = fps;
-		say_once("stream: set", key, value);
+		if (key_is(key, "MinimumFrameRate")) {
+			if (s->min_fps != fps) {
+				s->min_fps = fps;
+				say("stream: MinimumFrameRate %.2f", fps);
+			}
+		} else if (s->max_fps != fps) {
+			s->max_fps = fps;
+			say("stream: MaximumFrameRate %.2f", fps);
+		}
 		return 0;
 	}
 	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
@@ -3757,6 +3766,15 @@ worker(void *context)
 		isp.chroma_nr = s->chroma_nr;
 		isp.temporal_nr = s->temporal_nr;
 		isp.meter_center = s->meter_center;
+		/*
+		 * The wide sensor runs 60 fps for the back Video-FES-60 format (index 3, 1080p/720p60).
+		 * The 4K formats need two full GPU renders a frame, which do not fit a 60 fps budget, so
+		 * they stay at 30 fps as before; only the FES format releases the kernel's 3300-line floor.
+		 */
+		isp.fps_max = s->max_fps > 0 ? (uint32_t)(s->max_fps + 0.5) : 0;
+		if (isp.fps_max > 30 && s->format_index != 3) {
+			isp.fps_max = 30;
+		}
 		isp.denoise = !nv12 && s->chroma_nr ? hyperos_denoise_strength(f) : 0.0f;
 		if (!nv12 && isp_ae(&isp, f, &st, &c)) {
 			(void)write(device, &c, sizeof(c));

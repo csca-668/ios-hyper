@@ -106,6 +106,7 @@ struct isp {
 	unsigned        asked_wait;     /* (12-03) frames since the last ask without it in them: after 15, AE goes on anyway */
 	unsigned        ae_frames;      /* frames since the sensor started: the first few are still settling */
 	uint32_t        max_frame_lines;        /* the longest frame AE may ask for (0: twice the shortest) */
+	uint32_t        fps_max;                /* the stream's maximum frame rate (0: no frame-interval limit) */
 	struct isp_tuning *tuning;              /* isp_load_tuning()'s, or none */
 };
 
